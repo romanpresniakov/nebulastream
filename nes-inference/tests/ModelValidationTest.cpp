@@ -72,6 +72,33 @@ replaceFirstFieldType(const Schema<UnqualifiedUnboundField, Ordered>& schema, Da
     return std::move(fields) | std::ranges::to<Schema<UnqualifiedUnboundField, Ordered>>();
 }
 
+static Schema<UnqualifiedUnboundField, Ordered> typedFields(const std::vector<DataType::Type>& types)
+{
+    std::vector<UnqualifiedUnboundField> fieldVec;
+    fieldVec.reserve(types.size());
+    for (size_t i = 0; i < types.size(); ++i)
+    {
+        fieldVec.emplace_back(Identifier::parse(fmt::format("f{}", i)), dt(types.at(i)));
+    }
+    return std::move(fieldVec) | std::ranges::to<Schema<UnqualifiedUnboundField, Ordered>>();
+}
+
+/// Validation must fail with CannotLoadModel, and for the expected reason: several rules can
+/// reject the same schema, so the message pins down which one fired.
+static void expectValidationRejected(const std::filesystem::path& path, ModelSchema schema, std::string_view expectedMessage)
+{
+    try
+    {
+        RegisteredModel::create("m", path, std::move(schema));
+        FAIL() << "Expected validation to be rejected with: " << expectedMessage;
+    }
+    catch (const Exception& ex)
+    {
+        EXPECT_EQ(ex.code(), NES::ErrorCode::CannotLoadModel);
+        EXPECT_NE(std::string_view{ex.what()}.find(expectedMessage), std::string_view::npos) << ex.what();
+    }
+}
+
 static std::filesystem::path identityPath()
 {
     /// tiny_identity.onnx: f32, input shape [1,100], output shape [1,100] — 100 elements each side.
@@ -88,6 +115,12 @@ static std::filesystem::path fixedBatchPath()
 {
     /// tiny_fixed_batch.onnx: f32 identity with shape [4,100] on each side.
     return std::filesystem::path(INFERENCE_TEST_DATA) / "tiny_fixed_batch.onnx";
+}
+
+static std::filesystem::path twoInputsPath()
+{
+    /// tiny_two_inputs.onnx: f32 Concat(a [1,2], b [1,3]) -> y [1,5] — two input tensors, 5 output elements.
+    return std::filesystem::path(INFERENCE_TEST_DATA) / "tiny_two_inputs.onnx";
 }
 
 namespace
@@ -200,6 +233,93 @@ TEST_F(ModelValidationTest, RejectsModelWithFixedBatchDimension)
             fixedBatchPath(),
             ModelSchema{.inputs = fields(400, DataType::Type::FLOAT32), .outputs = fields(400, DataType::Type::FLOAT32)}),
         NES::ErrorCode::CannotLoadModel);
+}
+
+/// One VARSIZED field per input tensor, mapped positionally.
+TEST_F(ModelValidationTest, RegistersModelWithOneVarsizedFieldPerInputTensor)
+{
+    ASSERT_NO_THROW(RegisteredModel::create(
+        "two-inputs",
+        twoInputsPath(),
+        ModelSchema{.inputs = fields(2, DataType::Type::VARSIZED), .outputs = fields(5, DataType::Type::FLOAT32)}));
+}
+
+TEST_F(ModelValidationTest, RegistersModelWithMultipleVarsizedInputsAndVarsizedOutput)
+{
+    ASSERT_NO_THROW(RegisteredModel::create(
+        "two-inputs-varsized",
+        twoInputsPath(),
+        ModelSchema{.inputs = fields(2, DataType::Type::VARSIZED), .outputs = singleField("blob_out", dt(DataType::Type::VARSIZED))}));
+}
+
+TEST_F(ModelValidationTest, RejectsFewerVarsizedInputsThanInputTensors)
+{
+    expectValidationRejected(
+        twoInputsPath(),
+        ModelSchema{.inputs = fields(1, DataType::Type::VARSIZED), .outputs = fields(5, DataType::Type::FLOAT32)},
+        "declared 1 varsized field(s) but has 2");
+}
+
+TEST_F(ModelValidationTest, RejectsMoreVarsizedInputsThanInputTensors)
+{
+    expectValidationRejected(
+        twoInputsPath(),
+        ModelSchema{.inputs = fields(3, DataType::Type::VARSIZED), .outputs = fields(5, DataType::Type::FLOAT32)},
+        "declared 3 varsized field(s) but has 2");
+}
+
+TEST_F(ModelValidationTest, RejectsMultipleVarsizedInputsOnSingleInputModel)
+{
+    expectValidationRejected(
+        identityPath(),
+        ModelSchema{.inputs = fields(2, DataType::Type::VARSIZED), .outputs = fields(100, DataType::Type::FLOAT32)},
+        "declared 2 varsized field(s) but has 1");
+}
+
+/// FLOAT32 fields map element-wise onto a single tensor; they cannot be spread across several.
+TEST_F(ModelValidationTest, RejectsFloat32InputsOnMultipleInputTensors)
+{
+    expectValidationRejected(
+        twoInputsPath(),
+        ModelSchema{.inputs = fields(5, DataType::Type::FLOAT32), .outputs = fields(5, DataType::Type::FLOAT32)},
+        "found multiple tensors");
+}
+
+/// Mixing is rejected regardless of which type comes first.
+TEST_F(ModelValidationTest, RejectsVarsizedFollowedByFloat32Input)
+{
+    expectValidationRejected(
+        twoInputsPath(),
+        ModelSchema{
+            .inputs = typedFields({DataType::Type::VARSIZED, DataType::Type::FLOAT32}), .outputs = fields(5, DataType::Type::FLOAT32)},
+        "Mixing different types is not allowed");
+}
+
+TEST_F(ModelValidationTest, RejectsFloat32FollowedByVarsizedInput)
+{
+    expectValidationRejected(
+        twoInputsPath(),
+        ModelSchema{
+            .inputs = typedFields({DataType::Type::FLOAT32, DataType::Type::VARSIZED}), .outputs = fields(5, DataType::Type::FLOAT32)},
+        "Mixing different types is not allowed");
+}
+
+TEST_F(ModelValidationTest, RejectsMixedOutputTypes)
+{
+    expectValidationRejected(
+        identityPath(),
+        ModelSchema{
+            .inputs = fields(100, DataType::Type::FLOAT32), .outputs = typedFields({DataType::Type::FLOAT32, DataType::Type::VARSIZED})},
+        "Mixing different types is not allowed");
+}
+
+/// Relaxing the VARSIZED rule applies to inputs only; the output side keeps a single field.
+TEST_F(ModelValidationTest, RejectsMultipleVarsizedOutputs)
+{
+    expectValidationRejected(
+        twoInputsPath(),
+        ModelSchema{.inputs = fields(2, DataType::Type::VARSIZED), .outputs = fields(2, DataType::Type::VARSIZED)},
+        "VARSIZED requires exactly one Output field but got 2");
 }
 
 /// NOLINTEND(readability-magic-numbers)

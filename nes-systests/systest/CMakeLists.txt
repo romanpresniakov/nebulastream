@@ -187,6 +187,13 @@ if (NOT CODE_COVERAGE)
             NAME systest_compiler_without_inlining
             COMMAND systest --workingDir=${CMAKE_CURRENT_BINARY_DIR}/compiler_without_inlining --exclude-groups ${SYSTEST_EXCLUDE_GROUPS_COMPILER} --data ${EXPANDED_TEST_DATA_PATH} -- --worker.query_engine.number_of_worker_threads=1 --worker.default_query_execution.execution_mode=COMPILER --worker.default_query_execution.nautilus_inlining=FALSE)
     set_tests_properties(systest_compiler_without_inlining PROPERTIES LABELS "Systest" PROCESSORS 1)
+
+    if (ENABLE_INFERENCE_TESTS)
+        ExternalData_Add_Test(test-data
+                NAME systest_four_stations
+                COMMAND systest -g FourStations --clusterConfig ${CMAKE_CURRENT_SOURCE_DIR}/../configs/topologies/four-stations.yaml --workingDir=${CMAKE_CURRENT_BINARY_DIR}/four_stations --data ${EXPANDED_TEST_DATA_PATH})
+        set_tests_properties(systest_four_stations PROPERTIES LABELS "Systest" PROCESSORS 4)
+    endif ()
 endif (NOT CODE_COVERAGE)
 
 

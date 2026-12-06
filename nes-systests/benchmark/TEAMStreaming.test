@@ -3,25 +3,12 @@
 # groups: [TEAMBenchmark]
 
 # Every station reads its samples over TCP from its own sensor
-# (sensor-0N:5000), which replays the station's recording at 100 Hz and appends its send time (sent_ts, ms). A sliding
-# window of 30 s (the model input, 3000 samples) advancing every 1000 ms makes one prediction per step from the data.
+# (sensor-0N:5000), which replays the station's recording at 100 Hz and appends its send time
 #
-# Queries:
-#     1  default prediction       the stations send raw samples, sink-node runs the full model (network measurement)
-#     2  default latency          as 1 with timestamps
-#     3  partitioned prediction   every station runs the encoder per window, sink-node runs the head (network measurement)
-#     4  partitioned latency      as 3 with timestamps
-# Timestamps (ms since the epoch; all containers of the host share the clock):
-#     last_sent_ts      MAX of sent_ts in the window: when the sensor sent the newest sample of the prediction
-#     last_ingest_ts    MAX of CLOCK() directly after the station source
-#     station_done_ts   CLOCK() after the encoder on the station (partitioned only, MAX over the stations)
-#     sink_arrival_ts   MAX of CLOCK() in the window on sink-node
-#     output_ts         CLOCK() after the model on sink-node
 # Latency per prediction: output_ts - last_sent_ts.
-#
-# ADVANCE is 1000 MS here; for other values replace "1000 MS" and "UINT64(1001)". The expected results of queries 1 and 3
-# hold for 1000 MS only and include the windows NES flushes at the end of the stream (window_end after the last sample,
-# 102990); queries 2 and 4 always fail their check. Run with the sensors listening on sensor-01..04:
+# The expected results of queries 1 and 3
+# hold for 1000 MS only and include the windows NES flushes at the end of the stream.
+# Queries 2 and 4 always fail their check. Run with the sensors listening on sensor-01..04:
 #     systest -t nes-systests/benchmark/TEAMStreaming.test -g TEAMBenchmark --remote --clusterConfig nes-systests/configs/topologies/four-stations.yaml
 
 CREATE LOGICAL SOURCE station1(event_idx UINT64 NOT NULL, station_slot UINT64 NOT NULL, sample_idx UINT64 NOT NULL,
@@ -105,7 +92,6 @@ CREATE SINK partitionedLatency(event_idx UINT64 NOT NULL, window_end UINT64 NOT 
     last_sent_ts UINT64 NOT NULL, last_ingest_ts UINT64 NOT NULL, station_done_ts UINT64 NOT NULL, sink_arrival_ts UINT64 NOT NULL,
     output_ts UINT64 NOT NULL) TYPE File;
 
-# Default: the stations send their raw samples, sink-node assembles the inputs and runs the full model.
 SELECT event_idx, window_end,
     mag0_alpha * mag0_mu + mag1_alpha * mag1_mu + mag2_alpha * mag2_mu + mag3_alpha * mag3_mu + mag4_alpha * mag4_mu AS magnitude,
     (loc0_alpha * loc0_lat + loc1_alpha * loc1_lat + loc2_alpha * loc2_lat + loc3_alpha * loc3_lat + loc4_alpha * loc4_lat
@@ -198,7 +184,6 @@ INTO baselineLatency;
 ----
 3,0,0,0,0,0,0
 
-# Partitioned: every station encodes its own window, sink-node stacks the embeddings and runs the head.
 SELECT event_idx, window_end,
     mag0_alpha * mag0_mu + mag1_alpha * mag1_mu + mag2_alpha * mag2_mu + mag3_alpha * mag3_mu + mag4_alpha * mag4_mu AS magnitude,
     (loc0_alpha * loc0_lat + loc1_alpha * loc1_lat + loc2_alpha * loc2_lat + loc3_alpha * loc3_lat +

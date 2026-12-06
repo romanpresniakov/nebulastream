@@ -2,15 +2,9 @@
 # description: Network traffic and processing-time latency of the default and the partitioned TEAM setup on four stations
 # groups: [TEAMBenchmark]
 
-# Queries 1 and 3 are the default and the partitioned prediction without any instrumentation, for the network
-# measurement. Queries 2 and 4 are the same predictions with CLOCK() timestamps (ms) for the processing-time latency
-# (Karimov et al., 2018): the output time minus the ingestion time of the last tuple that went into the window.
-#     last_ingest_ts    MAX of CLOCK() over the station sources, i.e. when the last sample entered the system
-#     station_done_ts   CLOCK() after the encoder on the station (partitioned only, MAX over the stations)
-#     sink_arrival_ts   MAX of CLOCK() in the window on sink-node, i.e. when the last tuple reached the sink
-#     output_ts         CLOCK() after the model on sink-node
+# Queries 1 and 3 are the default and the partitioned prediction, queries 2 and 4 are the same predictions with CLOCK() timestamps (ms) for the processing-time latency.
 # The timestamps differ in every run, so queries 2 and 4 always fail their check; the measurement script reads their
-# result files instead. No GlobalConfiguration, so that the queries also run with systest --remote. Run with:
+# result files instead.
 #     systest -t nes-systests/benchmark/TEAMPartitioning.test -g TEAMBenchmark --clusterConfig nes-systests/configs/topologies/four-stations.yaml
 
 CREATE LOGICAL SOURCE stations(event_idx UINT64 NOT NULL, station_slot UINT64 NOT NULL, sample_idx UINT64 NOT NULL,

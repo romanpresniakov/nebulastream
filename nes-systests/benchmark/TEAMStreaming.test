@@ -1,0 +1,343 @@
+# name: benchmark/TEAMStreaming.test
+# description: Per-prediction latency and network traffic of the default and the partitioned TEAM setup on a paced sensor stream
+# groups: [TEAMBenchmark]
+
+# Every station reads its samples over TCP from its own sensor
+# (sensor-0N:5000), which replays the station's recording at 100 Hz and appends its send time
+#
+# Latency per prediction: output_ts - last_sent_ts.
+# The expected results of queries 1 and 3
+# hold for 1000 MS only and include the windows NES flushes at the end of the stream.
+# Queries 2 and 4 always fail their check. Run with the sensors listening on sensor-01..04:
+#     systest -t nes-systests/benchmark/TEAMStreaming.test -g TEAMBenchmark --remote --clusterConfig nes-systests/configs/topologies/four-stations.yaml
+
+CREATE LOGICAL SOURCE station1(event_idx UINT64 NOT NULL, station_slot UINT64 NOT NULL, sample_idx UINT64 NOT NULL,
+    timestamp_ms UINT64 NOT NULL, n FLOAT32 NOT NULL, e FLOAT32 NOT NULL, z FLOAT32 NOT NULL,
+    latitude FLOAT32 NOT NULL, longitude FLOAT32 NOT NULL, depth_km FLOAT32 NOT NULL, sent_ts UINT64 NOT NULL);
+CREATE PHYSICAL SOURCE FOR station1 TYPE TCP SET('station-01:8080' AS "SOURCE"."HOST", 'sensor-01' AS "SOURCE"."SOCKET_HOST",
+    5000 AS "SOURCE"."SOCKET_PORT", 10 AS "SOURCE"."FLUSH_INTERVAL_MS");
+CREATE LOGICAL SOURCE station2(event_idx UINT64 NOT NULL, station_slot UINT64 NOT NULL, sample_idx UINT64 NOT NULL,
+    timestamp_ms UINT64 NOT NULL, n FLOAT32 NOT NULL, e FLOAT32 NOT NULL, z FLOAT32 NOT NULL,
+    latitude FLOAT32 NOT NULL, longitude FLOAT32 NOT NULL, depth_km FLOAT32 NOT NULL, sent_ts UINT64 NOT NULL);
+CREATE PHYSICAL SOURCE FOR station2 TYPE TCP SET('station-02:8080' AS "SOURCE"."HOST", 'sensor-02' AS "SOURCE"."SOCKET_HOST",
+    5000 AS "SOURCE"."SOCKET_PORT", 10 AS "SOURCE"."FLUSH_INTERVAL_MS");
+CREATE LOGICAL SOURCE station3(event_idx UINT64 NOT NULL, station_slot UINT64 NOT NULL, sample_idx UINT64 NOT NULL,
+    timestamp_ms UINT64 NOT NULL, n FLOAT32 NOT NULL, e FLOAT32 NOT NULL, z FLOAT32 NOT NULL,
+    latitude FLOAT32 NOT NULL, longitude FLOAT32 NOT NULL, depth_km FLOAT32 NOT NULL, sent_ts UINT64 NOT NULL);
+CREATE PHYSICAL SOURCE FOR station3 TYPE TCP SET('station-03:8080' AS "SOURCE"."HOST", 'sensor-03' AS "SOURCE"."SOCKET_HOST",
+    5000 AS "SOURCE"."SOCKET_PORT", 10 AS "SOURCE"."FLUSH_INTERVAL_MS");
+CREATE LOGICAL SOURCE station4(event_idx UINT64 NOT NULL, station_slot UINT64 NOT NULL, sample_idx UINT64 NOT NULL,
+    timestamp_ms UINT64 NOT NULL, n FLOAT32 NOT NULL, e FLOAT32 NOT NULL, z FLOAT32 NOT NULL,
+    latitude FLOAT32 NOT NULL, longitude FLOAT32 NOT NULL, depth_km FLOAT32 NOT NULL, sent_ts UINT64 NOT NULL);
+CREATE PHYSICAL SOURCE FOR station4 TYPE TCP SET('station-04:8080' AS "SOURCE"."HOST", 'sensor-04' AS "SOURCE"."SOCKET_HOST",
+    5000 AS "SOURCE"."SOCKET_PORT", 10 AS "SOURCE"."FLUSH_INTERVAL_MS");
+
+CREATE MODEL teamBaseline ('model/team_baseline/saved_model_single_output')
+INPUT (waveforms VARSIZED, coords VARSIZED)
+OUTPUT (
+    mag0_alpha FLOAT32, mag0_mu FLOAT32, mag0_sigma FLOAT32,
+    mag1_alpha FLOAT32, mag1_mu FLOAT32, mag1_sigma FLOAT32,
+    mag2_alpha FLOAT32, mag2_mu FLOAT32, mag2_sigma FLOAT32,
+    mag3_alpha FLOAT32, mag3_mu FLOAT32, mag3_sigma FLOAT32,
+    mag4_alpha FLOAT32, mag4_mu FLOAT32, mag4_sigma FLOAT32,
+    loc0_alpha FLOAT32, loc0_lat FLOAT32, loc0_lon FLOAT32, loc0_depth FLOAT32, loc0_sigma_lat FLOAT32, loc0_sigma_lon FLOAT32, loc0_sigma_depth FLOAT32,
+    loc1_alpha FLOAT32, loc1_lat FLOAT32, loc1_lon FLOAT32, loc1_depth FLOAT32, loc1_sigma_lat FLOAT32, loc1_sigma_lon FLOAT32, loc1_sigma_depth FLOAT32,
+    loc2_alpha FLOAT32, loc2_lat FLOAT32, loc2_lon FLOAT32, loc2_depth FLOAT32, loc2_sigma_lat FLOAT32, loc2_sigma_lon FLOAT32, loc2_sigma_depth FLOAT32,
+    loc3_alpha FLOAT32, loc3_lat FLOAT32, loc3_lon FLOAT32, loc3_depth FLOAT32, loc3_sigma_lat FLOAT32, loc3_sigma_lon FLOAT32, loc3_sigma_depth FLOAT32,
+    loc4_alpha FLOAT32, loc4_lat FLOAT32, loc4_lon FLOAT32, loc4_depth FLOAT32, loc4_sigma_lat FLOAT32, loc4_sigma_lon FLOAT32, loc4_sigma_depth FLOAT32,
+    loc5_alpha FLOAT32, loc5_lat FLOAT32, loc5_lon FLOAT32, loc5_depth FLOAT32, loc5_sigma_lat FLOAT32, loc5_sigma_lon FLOAT32, loc5_sigma_depth FLOAT32,
+    loc6_alpha FLOAT32, loc6_lat FLOAT32, loc6_lon FLOAT32, loc6_depth FLOAT32, loc6_sigma_lat FLOAT32, loc6_sigma_lon FLOAT32, loc6_sigma_depth FLOAT32,
+    loc7_alpha FLOAT32, loc7_lat FLOAT32, loc7_lon FLOAT32, loc7_depth FLOAT32, loc7_sigma_lat FLOAT32, loc7_sigma_lon FLOAT32, loc7_sigma_depth FLOAT32,
+    loc8_alpha FLOAT32, loc8_lat FLOAT32, loc8_lon FLOAT32, loc8_depth FLOAT32, loc8_sigma_lat FLOAT32, loc8_sigma_lon FLOAT32, loc8_sigma_depth FLOAT32,
+    loc9_alpha FLOAT32, loc9_lat FLOAT32, loc9_lon FLOAT32, loc9_depth FLOAT32, loc9_sigma_lat FLOAT32, loc9_sigma_lon FLOAT32, loc9_sigma_depth FLOAT32,
+    loc10_alpha FLOAT32, loc10_lat FLOAT32, loc10_lon FLOAT32, loc10_depth FLOAT32, loc10_sigma_lat FLOAT32, loc10_sigma_lon FLOAT32, loc10_sigma_depth FLOAT32,
+    loc11_alpha FLOAT32, loc11_lat FLOAT32, loc11_lon FLOAT32, loc11_depth FLOAT32, loc11_sigma_lat FLOAT32, loc11_sigma_lon FLOAT32, loc11_sigma_depth FLOAT32,
+    loc12_alpha FLOAT32, loc12_lat FLOAT32, loc12_lon FLOAT32, loc12_depth FLOAT32, loc12_sigma_lat FLOAT32, loc12_sigma_lon FLOAT32, loc12_sigma_depth FLOAT32,
+    loc13_alpha FLOAT32, loc13_lat FLOAT32, loc13_lon FLOAT32, loc13_depth FLOAT32, loc13_sigma_lat FLOAT32, loc13_sigma_lon FLOAT32, loc13_sigma_depth FLOAT32,
+    loc14_alpha FLOAT32, loc14_lat FLOAT32, loc14_lon FLOAT32, loc14_depth FLOAT32, loc14_sigma_lat FLOAT32, loc14_sigma_lon FLOAT32, loc14_sigma_depth FLOAT32);
+
+CREATE MODEL teamEncoder ('model/team_baseline/team_encoder')
+INPUT (waveform VARSIZED)
+OUTPUT (embedding VARSIZED);
+
+CREATE MODEL teamHead ('model/team_baseline/team_head')
+INPUT (embeddings VARSIZED, coords VARSIZED, mask VARSIZED)
+OUTPUT (
+    mag0_alpha FLOAT32, mag0_mu FLOAT32, mag0_sigma FLOAT32,
+    mag1_alpha FLOAT32, mag1_mu FLOAT32, mag1_sigma FLOAT32,
+    mag2_alpha FLOAT32, mag2_mu FLOAT32, mag2_sigma FLOAT32,
+    mag3_alpha FLOAT32, mag3_mu FLOAT32, mag3_sigma FLOAT32,
+    mag4_alpha FLOAT32, mag4_mu FLOAT32, mag4_sigma FLOAT32,
+    loc0_alpha FLOAT32, loc0_lat FLOAT32, loc0_lon FLOAT32, loc0_depth FLOAT32, loc0_sigma_lat FLOAT32, loc0_sigma_lon FLOAT32, loc0_sigma_depth FLOAT32,
+    loc1_alpha FLOAT32, loc1_lat FLOAT32, loc1_lon FLOAT32, loc1_depth FLOAT32, loc1_sigma_lat FLOAT32, loc1_sigma_lon FLOAT32, loc1_sigma_depth FLOAT32,
+    loc2_alpha FLOAT32, loc2_lat FLOAT32, loc2_lon FLOAT32, loc2_depth FLOAT32, loc2_sigma_lat FLOAT32, loc2_sigma_lon FLOAT32, loc2_sigma_depth FLOAT32,
+    loc3_alpha FLOAT32, loc3_lat FLOAT32, loc3_lon FLOAT32, loc3_depth FLOAT32, loc3_sigma_lat FLOAT32, loc3_sigma_lon FLOAT32, loc3_sigma_depth FLOAT32,
+    loc4_alpha FLOAT32, loc4_lat FLOAT32, loc4_lon FLOAT32, loc4_depth FLOAT32, loc4_sigma_lat FLOAT32, loc4_sigma_lon FLOAT32, loc4_sigma_depth FLOAT32,
+    loc5_alpha FLOAT32, loc5_lat FLOAT32, loc5_lon FLOAT32, loc5_depth FLOAT32, loc5_sigma_lat FLOAT32, loc5_sigma_lon FLOAT32, loc5_sigma_depth FLOAT32,
+    loc6_alpha FLOAT32, loc6_lat FLOAT32, loc6_lon FLOAT32, loc6_depth FLOAT32, loc6_sigma_lat FLOAT32, loc6_sigma_lon FLOAT32, loc6_sigma_depth FLOAT32,
+    loc7_alpha FLOAT32, loc7_lat FLOAT32, loc7_lon FLOAT32, loc7_depth FLOAT32, loc7_sigma_lat FLOAT32, loc7_sigma_lon FLOAT32, loc7_sigma_depth FLOAT32,
+    loc8_alpha FLOAT32, loc8_lat FLOAT32, loc8_lon FLOAT32, loc8_depth FLOAT32, loc8_sigma_lat FLOAT32, loc8_sigma_lon FLOAT32, loc8_sigma_depth FLOAT32,
+    loc9_alpha FLOAT32, loc9_lat FLOAT32, loc9_lon FLOAT32, loc9_depth FLOAT32, loc9_sigma_lat FLOAT32, loc9_sigma_lon FLOAT32, loc9_sigma_depth FLOAT32,
+    loc10_alpha FLOAT32, loc10_lat FLOAT32, loc10_lon FLOAT32, loc10_depth FLOAT32, loc10_sigma_lat FLOAT32, loc10_sigma_lon FLOAT32, loc10_sigma_depth FLOAT32,
+    loc11_alpha FLOAT32, loc11_lat FLOAT32, loc11_lon FLOAT32, loc11_depth FLOAT32, loc11_sigma_lat FLOAT32, loc11_sigma_lon FLOAT32, loc11_sigma_depth FLOAT32,
+    loc12_alpha FLOAT32, loc12_lat FLOAT32, loc12_lon FLOAT32, loc12_depth FLOAT32, loc12_sigma_lat FLOAT32, loc12_sigma_lon FLOAT32, loc12_sigma_depth FLOAT32,
+    loc13_alpha FLOAT32, loc13_lat FLOAT32, loc13_lon FLOAT32, loc13_depth FLOAT32, loc13_sigma_lat FLOAT32, loc13_sigma_lon FLOAT32, loc13_sigma_depth FLOAT32,
+    loc14_alpha FLOAT32, loc14_lat FLOAT32, loc14_lon FLOAT32, loc14_depth FLOAT32, loc14_sigma_lat FLOAT32, loc14_sigma_lon FLOAT32, loc14_sigma_depth FLOAT32);
+
+CREATE SINK prediction(event_idx UINT64 NOT NULL, window_end UINT64 NOT NULL, magnitude FLOAT32 NOT NULL,
+    latitude FLOAT64 NOT NULL, longitude FLOAT64 NOT NULL, depth_km FLOAT64 NOT NULL) TYPE File;
+CREATE SINK baselineLatency(event_idx UINT64 NOT NULL, window_end UINT64 NOT NULL, magnitude FLOAT32 NOT NULL,
+    last_sent_ts UINT64 NOT NULL, last_ingest_ts UINT64 NOT NULL, sink_arrival_ts UINT64 NOT NULL, output_ts UINT64 NOT NULL) TYPE File;
+CREATE SINK partitionedLatency(event_idx UINT64 NOT NULL, window_end UINT64 NOT NULL, magnitude FLOAT32 NOT NULL,
+    last_sent_ts UINT64 NOT NULL, last_ingest_ts UINT64 NOT NULL, station_done_ts UINT64 NOT NULL, sink_arrival_ts UINT64 NOT NULL,
+    output_ts UINT64 NOT NULL) TYPE File;
+
+SELECT event_idx, window_end,
+    mag0_alpha * mag0_mu + mag1_alpha * mag1_mu + mag2_alpha * mag2_mu + mag3_alpha * mag3_mu + mag4_alpha * mag4_mu AS magnitude,
+    (loc0_alpha * loc0_lat + loc1_alpha * loc1_lat + loc2_alpha * loc2_lat + loc3_alpha * loc3_lat + loc4_alpha * loc4_lat
+        + loc5_alpha * loc5_lat + loc6_alpha * loc6_lat + loc7_alpha * loc7_lat + loc8_alpha * loc8_lat + loc9_alpha * loc9_lat
+        + loc10_alpha * loc10_lat + loc11_alpha * loc11_lat + loc12_alpha * loc12_lat + loc13_alpha * loc13_lat + loc14_alpha * loc14_lat)
+        * 100.0 / 111.195 + 42.0 AS latitude,
+    (loc0_alpha * loc0_lon + loc1_alpha * loc1_lon + loc2_alpha * loc2_lon + loc3_alpha * loc3_lon + loc4_alpha * loc4_lon
+        + loc5_alpha * loc5_lon + loc6_alpha * loc6_lon + loc7_alpha * loc7_lon + loc8_alpha * loc8_lon + loc9_alpha * loc9_lon
+        + loc10_alpha * loc10_lon + loc11_alpha * loc11_lon + loc12_alpha * loc12_lon + loc13_alpha * loc13_lon + loc14_alpha * loc14_lon)
+        * 100.0 / 111.195 + 12.0 AS longitude,
+    (loc0_alpha * loc0_depth + loc1_alpha * loc1_depth + loc2_alpha * loc2_depth + loc3_alpha * loc3_depth + loc4_alpha * loc4_depth
+        + loc5_alpha * loc5_depth + loc6_alpha * loc6_depth + loc7_alpha * loc7_depth + loc8_alpha * loc8_depth + loc9_alpha * loc9_depth
+        + loc10_alpha * loc10_depth + loc11_alpha * loc11_depth + loc12_alpha * loc12_depth + loc13_alpha * loc13_depth + loc14_alpha * loc14_depth)
+        * 100.0 AS depth_km
+FROM MODEL_INFERENCE(teamBaseline, (
+    SELECT event_idx, end AS window_end,
+        TENSOR_AGG(n, e, z AT (station_slot, sample_idx) SHAPE (25, 3000, 3)) AS waveforms,
+        TENSOR_AGG(latitude, longitude, depth_km AT (station_slot) SHAPE (25, 3)) AS coords
+    FROM (
+        SELECT event_idx, station_slot, sample_idx, timestamp_ms, n, e, z, latitude, longitude, depth_km FROM station1
+        UNION
+        SELECT event_idx, station_slot, sample_idx, timestamp_ms, n, e, z, latitude, longitude, depth_km FROM station2
+        UNION
+        SELECT event_idx, station_slot, sample_idx, timestamp_ms, n, e, z, latitude, longitude, depth_km FROM station3
+        UNION
+        SELECT event_idx, station_slot, sample_idx, timestamp_ms, n, e, z, latitude, longitude, depth_km FROM station4
+    )
+    GROUP BY event_idx
+    WINDOW SLIDING(timestamp_ms, SIZE 30 SEC, ADVANCE BY 1000 MS)))
+INTO prediction;
+----
+3,94000,3.491661,41.983824,12.119525,54.376161
+3,95000,3.489509,41.982046,12.112969,54.107082
+3,96000,3.494894,41.981566,12.101757,53.393143
+3,97000,3.497809,41.982654,12.099219,53.75247
+3,98000,3.498854,41.980996,12.099713,53.678089
+3,99000,3.498833,41.978854,12.102693,53.260863
+3,100000,3.498829,41.977588,12.108569,52.925318
+3,101000,3.497377,41.978115,12.110407,52.559924
+3,102000,3.496523,41.978778,12.110246,52.464443
+3,103000,3.496289,41.979666,12.109838,52.471024
+3,104000,3.496289,41.979666,12.109838,52.471024
+3,105000,3.496289,41.979666,12.109838,52.471024
+3,106000,3.496289,41.979666,12.109838,52.471024
+3,107000,3.496289,41.979666,12.109838,52.471024
+3,108000,3.496289,41.979666,12.109838,52.471024
+3,109000,3.496289,41.979666,12.109838,52.471024
+3,110000,3.496289,41.979666,12.109838,52.471024
+3,111000,3.496289,41.979666,12.109838,52.471024
+3,112000,3.496289,41.979666,12.109838,52.471024
+3,113000,3.496289,41.979666,12.109838,52.471024
+3,114000,3.496289,41.979666,12.109838,52.471024
+3,115000,3.496289,41.979666,12.109838,52.471024
+3,116000,3.496289,41.979666,12.109838,52.471024
+3,117000,3.496289,41.979666,12.109838,52.471024
+3,118000,3.496289,41.979666,12.109838,52.471024
+3,119000,3.496289,41.979666,12.109838,52.471024
+3,120000,3.496289,41.979666,12.109838,52.471024
+3,121000,3.496289,41.979666,12.109838,52.471024
+3,122000,3.496289,41.979666,12.109838,52.471024
+3,123000,3.496289,41.979666,12.109838,52.471024
+3,124000,3.496288,41.979665,12.109838,52.471149
+3,125000,3.496284,41.979672,12.109806,52.476704
+3,126000,3.496233,41.979688,12.109894,52.496463
+3,127000,3.495899,41.979962,12.110707,52.499408
+3,128000,3.494912,41.980939,12.11087,52.463371
+3,129000,3.493711,41.981675,12.109873,52.425325
+3,130000,3.49036,41.982751,12.109466,52.455783
+3,131000,3.478166,41.978031,12.109498,53.184426
+3,132000,3.464154,41.97869,12.105576,53.350937
+
+SELECT event_idx, window_end, mag0_alpha * mag0_mu + mag1_alpha * mag1_mu + mag2_alpha * mag2_mu + mag3_alpha * mag3_mu + mag4_alpha * mag4_mu AS magnitude, last_sent_ts, last_ingest_ts, sink_arrival_ts, CLOCK() AS output_ts
+FROM MODEL_INFERENCE(teamBaseline, (
+    SELECT event_idx, end AS window_end,
+        TENSOR_AGG(n, e, z AT (station_slot, sample_idx) SHAPE (25, 3000, 3)) AS waveforms,
+        TENSOR_AGG(latitude, longitude, depth_km AT (station_slot) SHAPE (25, 3)) AS coords,
+        MAX(sent_ts) AS last_sent_ts, MAX(ingest_ts) AS last_ingest_ts, MAX(CLOCK()) AS sink_arrival_ts
+    FROM (
+        SELECT event_idx, station_slot, sample_idx, timestamp_ms, n, e, z, latitude, longitude, depth_km, sent_ts, CLOCK() AS ingest_ts FROM station1
+        UNION
+        SELECT event_idx, station_slot, sample_idx, timestamp_ms, n, e, z, latitude, longitude, depth_km, sent_ts, CLOCK() AS ingest_ts FROM station2
+        UNION
+        SELECT event_idx, station_slot, sample_idx, timestamp_ms, n, e, z, latitude, longitude, depth_km, sent_ts, CLOCK() AS ingest_ts FROM station3
+        UNION
+        SELECT event_idx, station_slot, sample_idx, timestamp_ms, n, e, z, latitude, longitude, depth_km, sent_ts, CLOCK() AS ingest_ts FROM station4
+    )
+    GROUP BY event_idx
+    WINDOW SLIDING(timestamp_ms, SIZE 30 SEC, ADVANCE BY 1000 MS)))
+INTO baselineLatency;
+----
+3,0,0,0,0,0,0
+
+SELECT event_idx, window_end,
+    mag0_alpha * mag0_mu + mag1_alpha * mag1_mu + mag2_alpha * mag2_mu + mag3_alpha * mag3_mu + mag4_alpha * mag4_mu AS magnitude,
+    (loc0_alpha * loc0_lat + loc1_alpha * loc1_lat + loc2_alpha * loc2_lat + loc3_alpha * loc3_lat +
+        loc4_alpha * loc4_lat + loc5_alpha * loc5_lat + loc6_alpha * loc6_lat + loc7_alpha * loc7_lat +
+        loc8_alpha * loc8_lat + loc9_alpha * loc9_lat + loc10_alpha * loc10_lat + loc11_alpha * loc11_lat +
+        loc12_alpha * loc12_lat + loc13_alpha * loc13_lat + loc14_alpha * loc14_lat)
+        * 100.0 / 111.195 + 42.0 AS latitude,
+    (loc0_alpha * loc0_lon + loc1_alpha * loc1_lon + loc2_alpha * loc2_lon + loc3_alpha * loc3_lon +
+        loc4_alpha * loc4_lon + loc5_alpha * loc5_lon + loc6_alpha * loc6_lon + loc7_alpha * loc7_lon +
+        loc8_alpha * loc8_lon + loc9_alpha * loc9_lon + loc10_alpha * loc10_lon + loc11_alpha * loc11_lon +
+        loc12_alpha * loc12_lon + loc13_alpha * loc13_lon + loc14_alpha * loc14_lon)
+        * 100.0 / 111.195 + 12.0 AS longitude,
+    (loc0_alpha * loc0_depth + loc1_alpha * loc1_depth + loc2_alpha * loc2_depth + loc3_alpha * loc3_depth +
+        loc4_alpha * loc4_depth + loc5_alpha * loc5_depth + loc6_alpha * loc6_depth + loc7_alpha * loc7_depth +
+        loc8_alpha * loc8_depth + loc9_alpha * loc9_depth + loc10_alpha * loc10_depth + loc11_alpha * loc11_depth +
+        loc12_alpha * loc12_depth + loc13_alpha * loc13_depth + loc14_alpha * loc14_depth)
+        * 100.0 AS depth_km
+FROM MODEL_INFERENCE(teamHead, (
+    SELECT event_idx, MAX(window_end) AS window_end,
+        TENSOR_AGG(embedding AT (station_slot) SHAPE (25, 500)) AS embeddings,
+        TENSOR_AGG(lat, lon, depth AT (station_slot) SHAPE (25, 3)) AS coords,
+        TENSOR_AGG(FLOAT32(1) AT (station_slot) SHAPE (25)) AS mask
+    FROM (
+        SELECT event_idx, station_slot, window_start - UINT64(1001) AS step_key, window_end, lat, lon, depth, embedding
+        FROM MODEL_INFERENCE(teamEncoder, (
+            SELECT event_idx, station_slot, start AS window_start, end AS window_end,
+                TENSOR_AGG(n, e, z AT (sample_idx) SHAPE (3000, 3)) AS waveform,
+                MIN(latitude) AS lat, MIN(longitude) AS lon, MIN(depth_km) AS depth
+            FROM station1
+            GROUP BY event_idx, station_slot
+            WINDOW SLIDING(timestamp_ms, SIZE 30 SEC, ADVANCE BY 1000 MS)))
+        UNION
+        SELECT event_idx, station_slot, window_start - UINT64(1001) AS step_key, window_end, lat, lon, depth, embedding
+        FROM MODEL_INFERENCE(teamEncoder, (
+            SELECT event_idx, station_slot, start AS window_start, end AS window_end,
+                TENSOR_AGG(n, e, z AT (sample_idx) SHAPE (3000, 3)) AS waveform,
+                MIN(latitude) AS lat, MIN(longitude) AS lon, MIN(depth_km) AS depth
+            FROM station2
+            GROUP BY event_idx, station_slot
+            WINDOW SLIDING(timestamp_ms, SIZE 30 SEC, ADVANCE BY 1000 MS)))
+        UNION
+        SELECT event_idx, station_slot, window_start - UINT64(1001) AS step_key, window_end, lat, lon, depth, embedding
+        FROM MODEL_INFERENCE(teamEncoder, (
+            SELECT event_idx, station_slot, start AS window_start, end AS window_end,
+                TENSOR_AGG(n, e, z AT (sample_idx) SHAPE (3000, 3)) AS waveform,
+                MIN(latitude) AS lat, MIN(longitude) AS lon, MIN(depth_km) AS depth
+            FROM station3
+            GROUP BY event_idx, station_slot
+            WINDOW SLIDING(timestamp_ms, SIZE 30 SEC, ADVANCE BY 1000 MS)))
+        UNION
+        SELECT event_idx, station_slot, window_start - UINT64(1001) AS step_key, window_end, lat, lon, depth, embedding
+        FROM MODEL_INFERENCE(teamEncoder, (
+            SELECT event_idx, station_slot, start AS window_start, end AS window_end,
+                TENSOR_AGG(n, e, z AT (sample_idx) SHAPE (3000, 3)) AS waveform,
+                MIN(latitude) AS lat, MIN(longitude) AS lon, MIN(depth_km) AS depth
+            FROM station4
+            GROUP BY event_idx, station_slot
+            WINDOW SLIDING(timestamp_ms, SIZE 30 SEC, ADVANCE BY 1000 MS)))
+    )
+    GROUP BY event_idx
+    WINDOW TUMBLING(step_key, SIZE 1000 MS)))
+INTO prediction;
+----
+3,94000,3.491661,41.983824,12.119525,54.376161
+3,95000,3.489509,41.982046,12.112969,54.107082
+3,96000,3.494894,41.981566,12.101757,53.393143
+3,97000,3.497809,41.982654,12.099219,53.75247
+3,98000,3.498854,41.980996,12.099713,53.678089
+3,99000,3.498833,41.978854,12.102693,53.260863
+3,100000,3.498829,41.977588,12.108569,52.925318
+3,101000,3.497377,41.978115,12.110407,52.559924
+3,102000,3.496523,41.978778,12.110246,52.464443
+3,103000,3.496289,41.979666,12.109838,52.471024
+3,104000,3.496289,41.979666,12.109838,52.471024
+3,105000,3.496289,41.979666,12.109838,52.471024
+3,106000,3.496289,41.979666,12.109838,52.471024
+3,107000,3.496289,41.979666,12.109838,52.471024
+3,108000,3.496289,41.979666,12.109838,52.471024
+3,109000,3.496289,41.979666,12.109838,52.471024
+3,110000,3.496289,41.979666,12.109838,52.471024
+3,111000,3.496289,41.979666,12.109838,52.471024
+3,112000,3.496289,41.979666,12.109838,52.471024
+3,113000,3.496289,41.979666,12.109838,52.471024
+3,114000,3.496289,41.979666,12.109838,52.471024
+3,115000,3.496289,41.979666,12.109838,52.471024
+3,116000,3.496289,41.979666,12.109838,52.471024
+3,117000,3.496289,41.979666,12.109838,52.471024
+3,118000,3.496289,41.979666,12.109838,52.471024
+3,119000,3.496289,41.979666,12.109838,52.471024
+3,120000,3.496289,41.979666,12.109838,52.471024
+3,121000,3.496289,41.979666,12.109838,52.471024
+3,122000,3.496289,41.979666,12.109838,52.471024
+3,123000,3.496289,41.979666,12.109838,52.471024
+3,124000,3.496288,41.979665,12.109838,52.471149
+3,125000,3.496284,41.979672,12.109806,52.476704
+3,126000,3.496233,41.979688,12.109894,52.496463
+3,127000,3.495899,41.979962,12.110707,52.499408
+3,128000,3.494912,41.980939,12.11087,52.463371
+3,129000,3.493711,41.981675,12.109873,52.425325
+3,130000,3.49036,41.982751,12.109466,52.455783
+3,131000,3.478166,41.978031,12.109498,53.184426
+3,132000,3.464154,41.97869,12.105576,53.350937
+
+SELECT event_idx, window_end, mag0_alpha * mag0_mu + mag1_alpha * mag1_mu + mag2_alpha * mag2_mu + mag3_alpha * mag3_mu + mag4_alpha * mag4_mu AS magnitude, last_sent_ts, last_ingest_ts, station_done_ts, sink_arrival_ts, CLOCK() AS output_ts
+FROM MODEL_INFERENCE(teamHead, (
+    SELECT event_idx, MAX(window_end) AS window_end,
+        TENSOR_AGG(embedding AT (station_slot) SHAPE (25, 500)) AS embeddings,
+        TENSOR_AGG(lat, lon, depth AT (station_slot) SHAPE (25, 3)) AS coords,
+        TENSOR_AGG(FLOAT32(1) AT (station_slot) SHAPE (25)) AS mask,
+        MAX(last_sent_ts) AS last_sent_ts, MAX(last_ingest_ts) AS last_ingest_ts, MAX(station_done_ts) AS station_done_ts,
+        MAX(CLOCK()) AS sink_arrival_ts
+    FROM (
+        SELECT event_idx, station_slot, window_start - UINT64(1001) AS step_key, window_end, lat, lon, depth, embedding, last_sent_ts, last_ingest_ts, CLOCK() AS station_done_ts
+        FROM MODEL_INFERENCE(teamEncoder, (
+            SELECT event_idx, station_slot, start AS window_start, end AS window_end,
+                TENSOR_AGG(n, e, z AT (sample_idx) SHAPE (3000, 3)) AS waveform,
+                MIN(latitude) AS lat, MIN(longitude) AS lon, MIN(depth_km) AS depth,
+                MAX(sent_ts) AS last_sent_ts, MAX(ingest_ts) AS last_ingest_ts
+            FROM (SELECT event_idx, station_slot, sample_idx, timestamp_ms, n, e, z, latitude, longitude, depth_km, sent_ts, CLOCK() AS ingest_ts FROM station1)
+            GROUP BY event_idx, station_slot
+            WINDOW SLIDING(timestamp_ms, SIZE 30 SEC, ADVANCE BY 1000 MS)))
+        UNION
+        SELECT event_idx, station_slot, window_start - UINT64(1001) AS step_key, window_end, lat, lon, depth, embedding, last_sent_ts, last_ingest_ts, CLOCK() AS station_done_ts
+        FROM MODEL_INFERENCE(teamEncoder, (
+            SELECT event_idx, station_slot, start AS window_start, end AS window_end,
+                TENSOR_AGG(n, e, z AT (sample_idx) SHAPE (3000, 3)) AS waveform,
+                MIN(latitude) AS lat, MIN(longitude) AS lon, MIN(depth_km) AS depth,
+                MAX(sent_ts) AS last_sent_ts, MAX(ingest_ts) AS last_ingest_ts
+            FROM (SELECT event_idx, station_slot, sample_idx, timestamp_ms, n, e, z, latitude, longitude, depth_km, sent_ts, CLOCK() AS ingest_ts FROM station2)
+            GROUP BY event_idx, station_slot
+            WINDOW SLIDING(timestamp_ms, SIZE 30 SEC, ADVANCE BY 1000 MS)))
+        UNION
+        SELECT event_idx, station_slot, window_start - UINT64(1001) AS step_key, window_end, lat, lon, depth, embedding, last_sent_ts, last_ingest_ts, CLOCK() AS station_done_ts
+        FROM MODEL_INFERENCE(teamEncoder, (
+            SELECT event_idx, station_slot, start AS window_start, end AS window_end,
+                TENSOR_AGG(n, e, z AT (sample_idx) SHAPE (3000, 3)) AS waveform,
+                MIN(latitude) AS lat, MIN(longitude) AS lon, MIN(depth_km) AS depth,
+                MAX(sent_ts) AS last_sent_ts, MAX(ingest_ts) AS last_ingest_ts
+            FROM (SELECT event_idx, station_slot, sample_idx, timestamp_ms, n, e, z, latitude, longitude, depth_km, sent_ts, CLOCK() AS ingest_ts FROM station3)
+            GROUP BY event_idx, station_slot
+            WINDOW SLIDING(timestamp_ms, SIZE 30 SEC, ADVANCE BY 1000 MS)))
+        UNION
+        SELECT event_idx, station_slot, window_start - UINT64(1001) AS step_key, window_end, lat, lon, depth, embedding, last_sent_ts, last_ingest_ts, CLOCK() AS station_done_ts
+        FROM MODEL_INFERENCE(teamEncoder, (
+            SELECT event_idx, station_slot, start AS window_start, end AS window_end,
+                TENSOR_AGG(n, e, z AT (sample_idx) SHAPE (3000, 3)) AS waveform,
+                MIN(latitude) AS lat, MIN(longitude) AS lon, MIN(depth_km) AS depth,
+                MAX(sent_ts) AS last_sent_ts, MAX(ingest_ts) AS last_ingest_ts
+            FROM (SELECT event_idx, station_slot, sample_idx, timestamp_ms, n, e, z, latitude, longitude, depth_km, sent_ts, CLOCK() AS ingest_ts FROM station4)
+            GROUP BY event_idx, station_slot
+            WINDOW SLIDING(timestamp_ms, SIZE 30 SEC, ADVANCE BY 1000 MS)))
+    )
+    GROUP BY event_idx
+    WINDOW TUMBLING(step_key, SIZE 1000 MS)))
+INTO partitionedLatency;
+----
+3,0,0,0,0,0,0,0

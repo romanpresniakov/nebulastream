@@ -12,6 +12,7 @@
     limitations under the License.
 */
 
+#include <atomic>
 #include <barrier>
 #include <chrono>
 #include <cstdint>
@@ -25,9 +26,7 @@
 #include <Identifiers/Identifiers.hpp>
 #include <Listeners/QueryLog.hpp>
 #include <Runtime/Execution/QueryStatus.hpp>
-#include <Util/UUID.hpp>
 #include <ErrorHandling.hpp>
-#include <QueryId.hpp>
 
 using namespace std::chrono_literals;
 
@@ -39,10 +38,8 @@ class QueryLogTest : public ::testing::Test
 protected:
     void SetUp() override { queryLog = std::make_unique<QueryLog>(); }
 
-    static QueryId randomQueryId() { return QueryId::createLocal(LocalQueryId(generateUUID())); }
-
     std::unique_ptr<QueryLog> queryLog;
-    const QueryId testQueryId = randomQueryId();
+    const QueryId testQueryId = QueryId{1};
     const std::chrono::system_clock::time_point testTime = std::chrono::system_clock::now();
 };
 
@@ -71,8 +68,64 @@ TEST_F(QueryLogTest, GetLogForQuery)
 
 TEST_F(QueryLogTest, GetLogForNonExistentQuery)
 {
-    const auto log = queryLog->getLogForQuery(randomQueryId());
+    const auto log = queryLog->getLogForQuery(QueryId{1});
     EXPECT_FALSE(log.has_value());
+}
+
+TEST_F(QueryLogTest, RegisterQueryOnlyOnce)
+{
+    EXPECT_TRUE(queryLog->registerQuery(testQueryId, testTime));
+    EXPECT_FALSE(queryLog->registerQuery(testQueryId, testTime + 100ms));
+
+    const auto log = queryLog->getLogForQuery(testQueryId);
+    ASSERT_TRUE(log.has_value());
+    ASSERT_EQ(log->size(), 1);
+    EXPECT_EQ(log->at(0).state, QueryStatus::Registered);
+    EXPECT_EQ(log->at(0).timestamp, testTime);
+}
+
+TEST_F(QueryLogTest, RegisterQueryRejectsQueryWithEntries)
+{
+    queryLog->logQueryStatusChange(testQueryId, QueryStatus::Started, testTime);
+    queryLog->logQueryStatusChange(testQueryId, QueryStatus::Stopped, testTime + 100ms);
+
+    EXPECT_FALSE(queryLog->registerQuery(testQueryId, testTime + 200ms));
+    EXPECT_EQ(queryLog->getLogForQuery(testQueryId)->size(), 2);
+}
+
+TEST_F(QueryLogTest, RemoveQueryAllowsRegisteringAgain)
+{
+    ASSERT_TRUE(queryLog->registerQuery(testQueryId, testTime));
+    queryLog->removeQuery(testQueryId);
+
+    EXPECT_FALSE(queryLog->getQueryStatus(testQueryId).has_value());
+    EXPECT_TRUE(queryLog->registerQuery(testQueryId, testTime + 100ms));
+}
+
+TEST_F(QueryLogTest, ConcurrentRegisterQueryAcceptsOne)
+{
+    constexpr uint64_t numThreads = 8;
+    std::atomic<uint64_t> accepted{0};
+    {
+        std::barrier startBarrier{numThreads};
+        std::vector<std::jthread> threads;
+        threads.reserve(numThreads);
+        for (uint64_t threadId = 0; threadId < numThreads; ++threadId)
+        {
+            threads.emplace_back(
+                [&]
+                {
+                    startBarrier.arrive_and_wait();
+                    if (queryLog->registerQuery(testQueryId, std::chrono::system_clock::now()))
+                    {
+                        ++accepted;
+                    }
+                });
+        }
+    }
+
+    EXPECT_EQ(accepted.load(), 1);
+    EXPECT_EQ(queryLog->getLogForQuery(testQueryId)->size(), 1);
 }
 
 TEST_F(QueryLogTest, GetQuerySummarySuccessfulExecution)
@@ -139,14 +192,14 @@ TEST_F(QueryLogTest, GetQuerySummaryPartialExecution)
 
 TEST_F(QueryLogTest, GetQuerySummaryForNonExistentQuery)
 {
-    const auto status = queryLog->getQueryStatus(randomQueryId());
+    const auto status = queryLog->getQueryStatus(QueryId{1});
     EXPECT_FALSE(status.has_value());
 }
 
 TEST_F(QueryLogTest, MultipleQueriesIndependentLogs)
 {
-    const auto query1 = randomQueryId();
-    const auto query2 = randomQueryId();
+    const auto query1 = QueryId{1};
+    const auto query2 = QueryId{2};
 
     queryLog->logQueryStatusChange(query1, QueryStatus::Started, testTime);
     queryLog->logQueryStatusChange(query2, QueryStatus::Started, testTime + 50ms);
@@ -268,7 +321,7 @@ TEST_F(QueryLogTest, MultiThreadedLogging)
     queryIds.reserve(numQueries);
     for (uint64_t i = 0; i < numQueries; ++i)
     {
-        queryIds.push_back(randomQueryId());
+        queryIds.emplace_back(static_cast<int64_t>(i + 1));
     }
 
     std::barrier barrier{numThreads};

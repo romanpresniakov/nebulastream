@@ -40,7 +40,7 @@ We advance this vision through five core technologies:
 - **Adaptive Resource Management** - Reacts to topology or workload changes without interrupting queries.
 
 The system architecture spans sensor to cloud:
-1. **Sources & Sinks** - Built-in connectors (e.g., JDBC, MQTT, TCP) and formats (e.g., CSV, JSON) with plugin hooks for custom components; extend them via the plugin framework in the [Extensibility guide](docs/guide/extensibility.md).
+1. **Sources & Sinks** - Built-in connectors (MQTT, TCP, Kafka, files) and formats (CSV, JSON) with plugin hooks for custom components; extend them via the plugin framework in the [Extensibility guide](docs/guide/extensibility.md).
 2. **I/O Handling** - Thread-shared source processing and asynchronous callbacks minimize waiting time.
 3. **Query Submission** - SQL-like language with prebuilt operators such as join and aggregation, plus user-defined operator plugins.
 4. **Query Optimization** - Rule-based optimizer generates hardware-aware plans; users can extend the rule engine.
@@ -139,15 +139,19 @@ printf '1\n2\n3\n' > demo-input.csv
 cat > demo.sql <<'EOF'
 CREATE WORKER 'localhost:8080' SET ('localhost:9090' AS DATA);
 CREATE LOGICAL SOURCE demo(value UINT64);
-CREATE PHYSICAL SOURCE FOR demo TYPE File SET('./demo-input.csv' AS "SOURCE".FILE_PATH, 'localhost:8080' AS "SOURCE"."HOST", 'CSV' AS INPUT_FORMATTER."TYPE", '\n' AS INPUT_FORMATTER.TUPLE_DELIMITER, ',' AS INPUT_FORMATTER.FIELD_DELIMITER);
-CREATE SINK result(value UINT64) TYPE File SET('./demo-output.csv' AS "SINK".FILE_PATH, 'localhost:8080' AS "SINK"."HOST", 'CSV' AS "SINK".OUTPUT_FORMAT);
+CREATE PHYSICAL SOURCE FOR demo TYPE File SET('./demo-input.csv' AS FILE_SOURCE.FILE_PATH, 'localhost:8080' AS "SOURCE"."HOST", 'CSV' AS INPUT_FORMATTER."TYPE", '\n' AS CSV_INPUT_FORMATTER.TUPLE_DELIMITER, ',' AS CSV_INPUT_FORMATTER.FIELD_DELIMITER);
+CREATE SINK result(value UINT64) TYPE File SET('./demo-output.csv' AS FILE_SINK.FILE_PATH, 'localhost:8080' AS "SINK"."HOST", 'CSV' AS OUTPUT_FORMATTER."TYPE");
 SELECT value FROM demo INTO result;
 EOF
 
-cmake-build-debug/nes-frontend/apps/nes-repl -s localhost:8080 --on-exit WAIT_FOR_QUERY_TERMINATION < demo.sql
+cmake-build-debug/nes-frontend/repl/nes-repl --on-exit WAIT_FOR_QUERY_TERMINATION < demo.sql
 ```
 
 The generated CSV appears at `demo-output.csv`. For a single-process setup without worker registration or `HOST` settings, use `nes-repl-embedded`.
+
+By default a REPL keeps its catalog of workers, sources, sinks, and queries in memory, so a later session does not find the queries of an earlier one.
+A REPL started with `--persistent` and every `nes-cli` invocation store the catalog in one shared file instead.
+See [the persistent catalog](docs/guide/nebulastream-frontend.md#persistent-coordinator-catalog) for the location of the file and how to reset it.
 
 For further information about our frontends, check out the [Frontend Reference](docs/guide/nebulastream-frontend.md).
 

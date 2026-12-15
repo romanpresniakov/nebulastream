@@ -203,7 +203,7 @@ public:
         const auto trailingSpanningTupleBuffers = std::span(stagedBuffers);
         processSpanningTuple(trailingSpanningTupleBuffers, tlIndexPhaseResult.trailingSpanningTuple, indexer);
         assignTrailingRawBufferIndex(indexer.indexRawBuffer(
-            {std::bit_cast<const char*>(tlIndexPhaseResult.trailingSpanningTuple.data()),
+            {reinterpret_cast<const char*>(tlIndexPhaseResult.trailingSpanningTuple.data()),
              tlIndexPhaseResult.trailingSpanningTuple.size()}));
     }
 
@@ -219,7 +219,8 @@ public:
         allocateForLeadingSpanningTuple(arenaRef, sizeOfLeadingSpanningTuple);
         processSpanningTuple(leadingSpanningTupleBuffers, tlIndexPhaseResult.leadingSpanningTuple, indexer);
         assignLeadingRawBufferIndex(indexer.indexRawBuffer(
-            {std::bit_cast<const char*>(tlIndexPhaseResult.leadingSpanningTuple.data()), tlIndexPhaseResult.leadingSpanningTuple.size()}));
+            {reinterpret_cast<const char*>(tlIndexPhaseResult.leadingSpanningTuple.data()),
+             tlIndexPhaseResult.leadingSpanningTuple.size()}));
     }
 
     static size_t
@@ -241,13 +242,13 @@ private:
     {
         tlIndexPhaseResult.hasLeadingSpanningTupleBool = true;
         auto byteSpan = arenaRef.allocateMemory(sizeOfLeadingSpanningTuple);
-        tlIndexPhaseResult.leadingSpanningTuple = std::span<char>(std::bit_cast<char*>(byteSpan.data()), byteSpan.size());
+        tlIndexPhaseResult.leadingSpanningTuple = std::span<char>(reinterpret_cast<char*>(byteSpan.data()), byteSpan.size());
     }
 
     static void allocateForTrailingSpanningTuple(Arena& arenaRef, const size_t sizeOfTrailingSpanningTuple)
     {
         auto byteSpan = arenaRef.allocateMemory(sizeOfTrailingSpanningTuple);
-        tlIndexPhaseResult.trailingSpanningTuple = std::span<char>(std::bit_cast<char*>(byteSpan.data()), byteSpan.size());
+        tlIndexPhaseResult.trailingSpanningTuple = std::span<char>(reinterpret_cast<char*>(byteSpan.data()), byteSpan.size());
     }
 };
 
@@ -340,7 +341,13 @@ void parseLeadingRecord(
             = *getMemberWithOffset<RawBufferIndex*>(indexPhaseResult, offsetof(IndexPhaseResult, leadingSpanningTupleRawBufferIndex));
 
         auto record = getIndexPhaseResult()->leadingSpanningTupleRawBufferIndex->readSpanningRecord(
-            projections, spanningRecordPtr, nautilus::val<uint64_t>(0), indexer, leadingRawBufferIndex, bufferRef);
+            projections,
+            spanningRecordPtr,
+            nautilus::val<uint64_t>(0),
+            indexer,
+            leadingRawBufferIndex,
+            bufferRef,
+            executionCtx.pipelineMemoryProvider.arena);
         executeChild(executionCtx, record);
     }
 }
@@ -359,7 +366,13 @@ void parseRecordsInRawBuffer(
     while (getIndexPhaseResult()->rawBufferIndex->hasNext(bufferRecordIdx, rawBufferIndexVal))
     {
         auto record = getIndexPhaseResult()->rawBufferIndex->readSpanningRecord(
-            projections, recordBuffer.getMemArea(), bufferRecordIdx, indexer, rawBufferIndexVal, bufferRef);
+            projections,
+            recordBuffer.getMemArea(),
+            bufferRecordIdx,
+            indexer,
+            rawBufferIndexVal,
+            bufferRef,
+            executionCtx.pipelineMemoryProvider.arena);
         executeChild(executionCtx, record);
         bufferRecordIdx += 1;
     }
@@ -389,7 +402,13 @@ void parseTrailingRecord(
             = *getMemberWithOffset<RawBufferIndex*>(indexPhaseResult, offsetof(IndexPhaseResult, trailingSpanningTupleRawBufferIndex));
 
         auto record = getIndexPhaseResult()->trailingSpanningTupleRawBufferIndex->readSpanningRecord(
-            projections, spanningRecordPtr, nautilus::val<uint64_t>(0), indexer, trailingRawBufferIndex, bufferRef);
+            projections,
+            spanningRecordPtr,
+            nautilus::val<uint64_t>(0),
+            indexer,
+            trailingRawBufferIndex,
+            bufferRef,
+            executionCtx.pipelineMemoryProvider.arena);
         executeChild(executionCtx, record);
     }
 }

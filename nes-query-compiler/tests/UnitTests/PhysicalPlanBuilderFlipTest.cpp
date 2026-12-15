@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <unordered_set>
 #include <utility>
@@ -25,16 +26,21 @@
 #include <gtest/gtest.h>
 #include <BaseUnitTest.hpp>
 
+#include <Configurations/ConfigLiteral.hpp>
 #include <DataTypes/DataType.hpp>
 #include <DataTypes/DataTypeProvider.hpp>
 #include <DataTypes/UnboundField.hpp>
 #include <Identifiers/Identifier.hpp>
 #include <Identifiers/Identifiers.hpp>
+#include <Identifiers/QualifiedIdentifier.hpp>
 #include <Interface/BufferRef/LowerSchemaProvider.hpp>
 #include <Schema/Schema.hpp>
 #include <Schema/SchemaFwd.hpp>
-#include <Sinks/SinkCatalog.hpp>
-#include <Sources/SourceCatalog.hpp>
+#include <Sinks/SinkConfigSchema.hpp>
+#include <Sinks/SinkDescriptor.hpp>
+#include <Sources/LogicalSource.hpp>
+#include <Sources/SourceConfigSchema.hpp>
+#include <Sources/SourceDescriptor.hpp>
 #include <InputFormatterDescriptor.hpp>
 #include <PhysicalOperator.hpp>
 #include <PhysicalPlan.hpp>
@@ -47,11 +53,6 @@ namespace NES
 {
 namespace
 {
-
-QueryId randomQueryId()
-{
-    return QueryId::createLocal(LocalQueryId(generateUUID()));
-}
 
 using PipelineLocation = PhysicalOperatorWrapper::PipelineLocation;
 
@@ -73,16 +74,17 @@ public:
     std::shared_ptr<PhysicalOperatorWrapper> makeSourceWrapper()
     {
         auto schema = createSchema();
-        auto descriptor = sourceCatalog.getAnonymousSource(
-            Identifier::parse("File"),
-            schema,
-            Host("localhost"),
-            {{Identifier::parse(InputFormatterDescriptor::getTypeString()), "CSV"}},
-            {{Identifier::parse("file_path"), "/dev/null"}});
-        EXPECT_TRUE(descriptor.has_value());
-        auto sourceOp = SourceDescriptorPhysicalOperator(
-            std::move(descriptor.value()), /// NOLINT(bugprone-unchecked-optional-access)
-            OriginId(nextOriginId++));
+        const auto logicalSource = LogicalSource{Identifier::parse("1"), schema};
+        const Schema<LiteralConfigValue, Ordered> values{
+            LiteralConfigValue{QualifiedIdentifier::parse("file_path"), "/dev/null"},
+            LiteralConfigValue{QualifiedIdentifier::parse("host"), "localhost"},
+            LiteralConfigValue{QualifiedIdentifier::parse("type"), "CSV"}};
+        auto configSchema = SourceConfigSchema::create(Identifier::parse("File"), Identifier::parse("CSV")).value();
+        auto [generalConfig, pluginConfig, inputFormatterDescriptor, declaredSchema] = configSchema.resolveConfigs(values).value();
+        auto descriptor = PhysicalSourceBuilder{std::move(generalConfig), std::move(pluginConfig), std::move(inputFormatterDescriptor)}
+                              .build(PhysicalSourceId{1}, *logicalSource.getSchema(), std::nullopt)
+                              .value();
+        auto sourceOp = SourceDescriptorPhysicalOperator(std::move(descriptor), OriginId(nextOriginId++));
         return std::make_shared<PhysicalOperatorWrapper>(
             PhysicalOperator{sourceOp}, schema, schema, MemoryLayoutType::ROW_LAYOUT, MemoryLayoutType::ROW_LAYOUT, PipelineLocation::SCAN);
     }
@@ -91,10 +93,21 @@ public:
     std::shared_ptr<PhysicalOperatorWrapper> makeSinkWrapper() const
     {
         auto schema = createSchema();
-        auto descriptor = sinkCatalog.getAnonymousSink(
-            schema, Identifier::parse("Print"), Host("localhost"), {{Identifier::parse("output_format"), "CSV"}}, {});
-        EXPECT_TRUE(descriptor.has_value());
-        auto sinkOp = SinkPhysicalOperator(descriptor.value()); /// NOLINT(bugprone-unchecked-optional-access)
+        auto [generalConfig, sinkSchema, pluginSinkConfig, outputFormatterDescriptor]
+            = SinkConfigSchema::create(Identifier::parse("Print"), Identifier::parse("CSV"))
+                  .value()
+                  .resolveConfigs(
+                      Schema<LiteralConfigValue, Ordered>{
+                          LiteralConfigValue{QualifiedIdentifier::parse("HOST"), "localhost"},
+                          LiteralConfigValue{QualifiedIdentifier::parse("OUTPUT_FORMATTER.TYPE"), "CSV"}})
+                  .value();
+        auto descriptor = SinkDescriptor::createAnonymous(
+            INITIAL_SINK_ID,
+            std::make_shared<const Schema<UnqualifiedUnboundField, Ordered>>(schema),
+            std::move(generalConfig),
+            std::move(pluginSinkConfig),
+            std::move(outputFormatterDescriptor));
+        auto sinkOp = SinkPhysicalOperator(descriptor);
         return std::make_shared<PhysicalOperatorWrapper>(
             PhysicalOperator{sinkOp}, schema, schema, MemoryLayoutType::ROW_LAYOUT, MemoryLayoutType::ROW_LAYOUT, PipelineLocation::EMIT);
     }
@@ -165,8 +178,6 @@ public:
         return visited.size();
     }
 
-    SourceCatalog sourceCatalog;
-    SinkCatalog sinkCatalog;
     uint64_t nextOriginId = 1;
 };
 
@@ -179,7 +190,7 @@ TEST_F(PhysicalPlanBuilderFlipTest, LinearChainFlip)
     /// Build sink->source graph: sink is root, source is child.
     sink->addChild(source);
 
-    auto builder = PhysicalPlanBuilder(QueryId::createLocal(LocalQueryId(generateUUID())));
+    auto builder = PhysicalPlanBuilder(QueryId{1});
     builder.addSinkRoot(sink);
     auto plan = std::move(builder).finalize();
 
@@ -209,7 +220,7 @@ TEST_F(PhysicalPlanBuilderFlipTest, DiamondShapeFlip)
     unionOp->addChild(source2);
     sink->addChild(unionOp);
 
-    auto builder = PhysicalPlanBuilder(randomQueryId());
+    auto builder = PhysicalPlanBuilder(QueryId{1});
     builder.addSinkRoot(sink);
     auto plan = std::move(builder).finalize();
 
@@ -247,7 +258,7 @@ TEST_F(PhysicalPlanBuilderFlipTest, MultiOperatorChainFlip)
     union1->addChild(union2);
     sink->addChild(union1);
 
-    auto builder = PhysicalPlanBuilder(randomQueryId());
+    auto builder = PhysicalPlanBuilder(QueryId{1});
     builder.addSinkRoot(sink);
     auto plan = std::move(builder).finalize();
 
@@ -286,7 +297,7 @@ TEST_F(PhysicalPlanBuilderFlipTest, EdgeCountPreserved)
 
     const size_t expectedEdges = 3;
 
-    auto builder = PhysicalPlanBuilder(randomQueryId());
+    auto builder = PhysicalPlanBuilder(QueryId{1});
     builder.addSinkRoot(sink);
     auto plan = std::move(builder).finalize();
 

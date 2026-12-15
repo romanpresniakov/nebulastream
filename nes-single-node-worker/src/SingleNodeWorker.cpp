@@ -19,11 +19,9 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <unistd.h>
-#include <Configurations/ConfigValuePrinter.hpp>
 #include <Identifiers/Identifiers.hpp>
 #include <Identifiers/NESStrongType.hpp>
 #include <Identifiers/NESStrongTypeFormat.hpp>
@@ -31,7 +29,9 @@
 #include <Plans/LogicalPlan.hpp>
 #include <Runtime/NodeEngineBuilder.hpp>
 
+#include <Util/DumpMode.hpp>
 #include <Util/Logger/Logger.hpp>
+#include <Util/Logger/impl/NesLogger.hpp>
 #include <Util/PlanRenderer.hpp>
 #include <Util/Pointers.hpp>
 #include <Util/UUID.hpp>
@@ -42,10 +42,10 @@
 #include <GoogleEventTracePrinter.hpp>
 #include <NetworkOptions.hpp>
 #include <QueryCompiler.hpp>
-#include <QueryId.hpp>
 #include <QueryStatus.hpp>
 #include <SingleNodeWorkerConfiguration.hpp>
 #include <WorkerStatus.hpp>
+#include <scope_guard.hpp>
 
 extern void initNetworkServices(const std::string& connectionAddr, const NES::Host& host, const NES::NetworkOptions& options);
 
@@ -59,13 +59,8 @@ SingleNodeWorker& SingleNodeWorker::operator=(SingleNodeWorker&& other) noexcept
 SingleNodeWorker::SingleNodeWorker(const SingleNodeWorkerConfiguration& configuration, const Host& host)
     : listener(std::make_shared<CompositeStatisticListener>()), configuration(configuration)
 {
-    {
-        std::stringstream configStr;
-        ConfigValuePrinter printer(configStr);
-        SingleNodeWorkerConfiguration(configuration).accept(printer);
-        NES_INFO("Starting SingleNodeWorker {} with configuration:\n{}", host.getRawValue(), configStr.str());
-    }
-    if (configuration.enableGoogleEventTrace.getValue())
+    NES_INFO("Starting SingleNodeWorker {}", host.getRawValue());
+    if (configuration.enableGoogleEventTrace)
     {
         auto googleTracePrinter = std::make_shared<GoogleEventTracePrinter>(
             fmt::format("trace_{}_{:%Y-%m-%d_%H-%M-%S}_{:d}.json", host.getRawValue(), std::chrono::system_clock::now(), ::getpid()));
@@ -76,18 +71,18 @@ SingleNodeWorker::SingleNodeWorker(const SingleNodeWorkerConfiguration& configur
     nodeEngine = NodeEngineBuilder(configuration.workerConfiguration, copyPtr(listener)).build(host);
     compiler = std::make_unique<QueryCompilation::QueryCompiler>(configuration.workerConfiguration.defaultQueryExecution);
 
-    if (!configuration.dataAddress.getValue().empty())
+    if (!configuration.dataAddress.empty())
     {
         const auto& networkConfig = configuration.workerConfiguration.network;
         initNetworkServices(
-            configuration.dataAddress.getValue(),
+            configuration.dataAddress,
             host,
             NetworkOptions{
-                .senderQueueSize = static_cast<uint32_t>(networkConfig.senderQueueSize.getValue()),
-                .maxPendingAcks = static_cast<uint32_t>(networkConfig.maxPendingAcks.getValue()),
-                .receiverQueueSize = static_cast<uint32_t>(networkConfig.receiverQueueSize.getValue()),
-                .senderIOThreads = static_cast<uint32_t>(networkConfig.senderIOThreads.getValue()),
-                .receiverIOThreads = static_cast<uint32_t>(networkConfig.receiverIOThreads.getValue()),
+                .senderQueueSize = static_cast<uint32_t>(networkConfig.senderQueueSize),
+                .maxPendingAcks = static_cast<uint32_t>(networkConfig.maxPendingAcks),
+                .receiverQueueSize = static_cast<uint32_t>(networkConfig.receiverQueueSize),
+                .senderIOThreads = static_cast<uint32_t>(networkConfig.senderIOThreads),
+                .receiverIOThreads = static_cast<uint32_t>(networkConfig.receiverIOThreads),
             });
     }
 }
@@ -96,33 +91,36 @@ std::expected<QueryId, Exception> SingleNodeWorker::startQuery(LogicalPlan plan)
 {
     CPPTRACE_TRY
     {
-        /// Check if the plan already has a local query ID, generate one if needed
-        /// but preserve the distributed query ID if present
-        if (plan.getQueryId().getLocalQueryId() == INVALID_LOCAL_QUERY_ID)
+        if (plan.getQueryId() == INVALID_QUERY_ID)
         {
-            auto localId = LocalQueryId(generateUUID());
-            if (plan.getQueryId().isDistributed())
-            {
-                plan.setQueryId(QueryId::create(localId, plan.getQueryId().getDistributedQueryId()));
-            }
-            else
-            {
-                plan.setQueryId(QueryId::createLocal(localId));
-            }
+            throw QueryInvalid("Plan must have a valid QueryId");
         }
 
-        const LogContext context("queryId", plan.getQueryId());
+        const auto queryId = plan.getQueryId();
+        const LogContext context("queryId", queryId);
+
+        /// A coordinator repeats a start when the reply was lost.
+        /// A start with a known query id is rejected, so the worker never runs two instances of one query.
+        /// The query log gets its first entry before compilation, so this also holds for a request that arrives during compilation.
+        if (not nodeEngine->getQueryLog()->registerQuery(queryId, std::chrono::system_clock::now()))
+        {
+            throw QueryAlreadyRegistered("{}", queryId);
+        }
+        /// A query that could not be compiled or handed to the engine was never started, so a later start may try again.
+        SCOPE_FAIL
+        {
+            nodeEngine->getQueryLog()->removeQuery(queryId);
+        };
 
         const auto planStr = explain(plan, ExplainVerbosity::Debug);
-        NES_INFO("Registering query {} with plan:\n{}", plan.getQueryId(), planStr);
-        listener->onEvent(SubmitQuerySystemEvent{plan.getQueryId(), planStr});
-        const DumpMode dumpMode(
-            configuration.workerConfiguration.dumpQueryCompilationIR.getValue(), configuration.workerConfiguration.dumpGraph.getValue());
+        NES_INFO("Registering query {} with plan:\n{}", queryId, planStr);
+        listener->onEvent(SubmitQuerySystemEvent{queryId, planStr});
+        const DumpMode dumpMode(configuration.workerConfiguration.dumpQueryCompilationIR, configuration.workerConfiguration.dumpGraph);
         auto request = std::make_unique<QueryCompilation::QueryCompilationRequest>(plan);
         request->dumpCompilationResult = dumpMode;
         auto result = compiler->compileQuery(std::move(request));
         INVARIANT(result, "expected successful query compilation or exception, but got nothing");
-        nodeEngine->startQuery(plan.getQueryId(), std::move(result));
+        nodeEngine->startQuery(queryId, std::move(result));
         return plan.getQueryId();
     }
     CPPTRACE_CATCH(...)
@@ -167,50 +165,27 @@ std::expected<LocalQueryStatusSnapshot, Exception> SingleNodeWorker::getQuerySta
 
 WorkerStatus SingleNodeWorker::getWorkerStatus(std::chrono::system_clock::time_point after) const
 {
-    const std::chrono::system_clock::time_point until = std::chrono::system_clock::now();
-    const auto summaries = nodeEngine->getQueryLog()->getStatus();
-    WorkerStatus status;
-    status.after = after;
-    status.until = until;
-    for (const auto& [queryId, state, metrics] : summaries)
+    /// Take `until` before the snapshots, so that the next status lists a query that terminates in between.
+    const auto until = std::chrono::system_clock::now();
+    WorkerStatus status{.after = after, .until = until, .activeQueries = {}, .terminatedQueries = {}};
+    for (const auto& [queryId, state, metrics] : nodeEngine->getQueryLog()->getStatus())
     {
         switch (state)
         {
+            /// A query that is still compiling is listed, so a caller does not start it a second time.
             case QueryStatus::Registered:
-                /// Ignore these for the worker status
-                break;
             case QueryStatus::Started:
-                INVARIANT(metrics.start.has_value(), "If query is started, it should have a start timestamp");
-                if (metrics.start.value() >= after)
+            case QueryStatus::Running:
+                status.activeQueries.emplace_back(queryId, metrics.running);
+                break;
+            case QueryStatus::Stopped:
+            case QueryStatus::Failed:
+                INVARIANT(metrics.stop.has_value(), "If query has terminated, it should have a stop timestamp");
+                if (const auto stop = metrics.stop.value(); stop >= after)
                 {
-                    status.activeQueries.emplace_back(queryId, std::nullopt);
+                    status.terminatedQueries.emplace_back(queryId, metrics.running, stop, metrics.error);
                 }
                 break;
-            case QueryStatus::Running: {
-                INVARIANT(metrics.running.has_value(), "If query is running, it should have a running timestamp");
-                if (metrics.running.value() >= after)
-                {
-                    status.activeQueries.emplace_back(queryId, metrics.running.value());
-                }
-                break;
-            }
-            case QueryStatus::Stopped: {
-                INVARIANT(metrics.running.has_value(), "If query is stopped, it should have a running timestamp");
-                INVARIANT(metrics.stop.has_value(), "If query is stopped, it should have a stopped timestamp");
-                if (metrics.stop.value() >= after)
-                {
-                    status.terminatedQueries.emplace_back(queryId, metrics.running, metrics.stop.value(), metrics.error);
-                }
-                break;
-            }
-            case QueryStatus::Failed: {
-                INVARIANT(metrics.stop.has_value(), "If query has failed, it should have a stopped timestamp");
-                if (metrics.stop.value() >= after)
-                {
-                    status.terminatedQueries.emplace_back(queryId, metrics.running, metrics.stop.value(), metrics.error);
-                }
-                break;
-            }
         }
     }
     return status;

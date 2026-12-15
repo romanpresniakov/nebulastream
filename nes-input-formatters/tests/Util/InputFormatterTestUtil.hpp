@@ -26,9 +26,9 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
-#include <Configurations/Descriptor.hpp>
 #include <DataTypes/UnboundField.hpp>
 #include <DataTypes/UnboundSchema.hpp>
 #include <Identifiers/Identifier.hpp>
@@ -50,7 +50,9 @@
 #include <Sources/SourceReturnType.hpp>
 #include <Util/Logger/Logger.hpp>
 #include <nautilus/std/sstream.h>
+#include <BackpressureManager.hpp>
 #include <ErrorHandling.hpp>
+#include <InputFormatterDescriptor.hpp>
 #include <TestTaskQueue.hpp>
 #include <Util.hpp>
 #include <val.hpp>
@@ -99,7 +101,7 @@ struct TestConfig
     size_t numRequiredBuffers{};
     uint64_t sizeOfRawBuffers{};
     uint64_t sizeOfFormattedBuffers{};
-    DescriptorConfig::Config parserConfig;
+    InputFormatterDescriptor parserConfig;
     std::vector<TestDataTypes> testSchema;
     const MemoryLayoutType memoryLayoutType;
     /// Each workerThread(vector) can produce multiple buffers(vector) with multiple tuples(vector<TupleSchemaTemplate>)
@@ -165,12 +167,16 @@ createSchema(const std::vector<TestDataTypes>& testDataTypes, const std::vector<
 /// Creates an emit function that places buffers into 'resultBuffers' when there is data.
 SourceReturnType::EmitFunction getEmitFunction(ThreadSafeVector<TupleBuffer>& resultBuffers);
 
-std::pair<BackpressureController, std::unique_ptr<SourceHandle>> createFileSource(
-    SourceCatalog& sourceCatalog,
+std::pair<ExternalBackpressureVoter, std::unique_ptr<SourceHandle>> createFileSource(
     const std::string& filePath,
     const Schema<UnqualifiedUnboundField, Ordered>& schema,
     std::shared_ptr<BufferManager> sourceBufferPool,
     size_t numberOfRequiredSourceBuffers);
+
+/// Resolves the literal values against the formatter's declared config schema and instantiates
+/// the formatter-defined config struct via the config registries.
+InputFormatterDescriptor
+provideInputFormatterDescriptor(const std::string& type, const std::vector<std::pair<std::string, std::string>>& values);
 
 /// Waits until source reached EoS
 void waitForSource(const std::vector<TupleBuffer>& resultBuffers, size_t numExpectedBuffers);
@@ -179,7 +185,7 @@ void waitForSource(const std::vector<TupleBuffer>& resultBuffers, size_t numExpe
 bool compareFiles(const std::filesystem::path& file1, const std::filesystem::path& file2);
 
 std::shared_ptr<CompiledExecutablePipelineStage> createInputFormatter(
-    const DescriptorConfig::Config& parserConfiguration,
+    const InputFormatterDescriptor& parserConfiguration,
     const Schema<UnqualifiedUnboundField, Ordered>& schema,
     MemoryLayoutType memoryLayoutType,
     size_t sizeOfFormattedBuffers,
@@ -460,8 +466,9 @@ std::vector<std::vector<TupleBuffer>> createExpectedResults(const TestHandle<Tup
         /// expectedBuffersVector: vector<TupleSchemaTemplate>
         for (const auto& expectedBuffersVector : workerThreadResultVector.expectedResultsForThread)
         {
-            expectedTupleBuffers.at(0).emplace_back(createTupleBufferFromTuples<TupleSchemaTemplate, PrintDebug>(
-                testHandle.schema, *testHandle.formattedBufferManager, expectedBuffersVector));
+            expectedTupleBuffers.at(0).emplace_back(
+                createTupleBufferFromTuples<TupleSchemaTemplate, PrintDebug>(
+                    testHandle.schema, *testHandle.formattedBufferManager, expectedBuffersVector));
         }
     }
     return expectedTupleBuffers;

@@ -51,14 +51,12 @@ jobs:
           images: |
             nebulastream/nes-ci:${{ inputs.dev_image_tag }}-libcxx-none
           docker_username: ${{ secrets.DOCKER_USER_NAME }}
-          docker_password: ${{ secrets.DOCKER_SECRET }}
+          docker_password: ${{ secrets.DOCKER_PULL_SECRET }}
 
       - uses: ./.github/steps/run-in-container
         name: Build systest
         with:
           image_name: nebulastream/nes-ci:${{ inputs.dev_image_tag }}-libcxx-none
-          docker_username: ${{ secrets.DOCKER_USER_NAME }}
-          docker_password: ${{ secrets.DOCKER_SECRET }}
           run: |
             source .github/.env/test-none.env
             sccache --start-server
@@ -72,8 +70,6 @@ jobs:
         name: Run SLT corpus
         with:
           image_name: nebulastream/nes-ci:${{ inputs.dev_image_tag }}-libcxx-none
-          docker_username: ${{ secrets.DOCKER_USER_NAME }}
-          docker_password: ${{ secrets.DOCKER_SECRET }}
           run: |
             source .github/.env/test-none.env
             corpus_root="nightly-systest-corpus/${{ inputs.corpus_path }}"
@@ -104,7 +100,8 @@ jobs:
         if: ${{ failure() && !cancelled() && !github.event.act }}
         with:
           name: nightly-slt-corpus-logs
+          # The run's working directory is left out: it holds one result file per query, over 300000 files,
+          # and the upload fails on that many files with `Maximum call stack size exceeded`.
           path: |
             build/nes-systests/SystemTest_*.log
             build/nes-systests/latest.log
-            build/nes-systests/nightly-slt-corpus/**

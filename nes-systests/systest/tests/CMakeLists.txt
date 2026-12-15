@@ -24,20 +24,38 @@ add_nes_test_systest(systest-test-discovery-test
         "Discovery/TestDiscoveryTests.cpp")
 
 add_nes_test_systest(systest-run-policy-test
-        "Config/RunPolicyTests.cpp")
+        "Config/RunPolicyTests.cpp"
+        "Config/ClusterConfigTests.cpp"
+        "Config/TestRootTests.cpp")
 
 add_nes_test_systest(slt-parser-test
         "Parser/SystestParserTests.cpp"
         "Parser/SystestParserInvalidTestFilesTests.cpp"
         "Parser/SystestParserValidTestFilesTests.cpp"
         "ResultChecker/ResultCheckerTests.cpp"
-        "Runner/SystestRunnerTest.cpp"
-        "SystestStateTests.cpp"
+        "ResultChecker/OutcomeCheckerTests.cpp"
+        "Model/KeepSelectedStatementsTests.cpp"
         "Model/TestCaseIdTests.cpp"
         "WorkingDirectoryGuardTests.cpp")
 
 add_nes_test_systest(testfile-builder-test
-        "Parser/TestFileBuilderTests.cpp")
+        "Parser/TestFileBuilderTests.cpp"
+        "Parser/TestFilePartitionTests.cpp")
+
+add_nes_test_systest(systest-name-prefixer-test
+        "Rewriter/NamePrefixerTests.cpp")
+
+add_nes_test_systest(systest-test-file-rewriter-test
+        "Rewriter/TestFilePreparerTests.cpp")
+
+add_nes_test_systest(systest-benchmark-test
+        "BenchmarkTests.cpp")
+
+add_nes_test_systest(systest-executor-test
+        "ExecutorTests.cpp")
+
+add_nes_test_systest(systest-runner-test
+        "Runner/RunnerTests.cpp")
 
 add_nes_test_systest(slt-e2e-test
         "SystestE2ETests.cpp")

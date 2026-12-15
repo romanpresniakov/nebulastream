@@ -75,6 +75,13 @@ The CI will create a development image based on the latest set of dependencies a
 Lastly, the dependency image is used to build the development image, which contains additional tools we use in our CI or
 during daily development (e.g., clang-format, clang-tidy, gdb, ...).
 
+By default, the `dependency` image includes debug and release builds of all dependencies. The CI skips the debug builds
+by setting the `RELEASE_ONLY_DEPENDENCIES=true` build argument, because some GitHub-hosted runners do not have the disk
+for them. All images on Docker Hub, which `scripts/install-local-docker-environment.sh` uses by default, are therefore
+release-only, and Debug builds of NebulaStream link the release builds of the dependencies. To get the debug builds,
+build the images locally with `scripts/install-local-docker-environment.sh -l`, or build the dependencies without Docker.
+The image tag only depends on the dependency hash, so it does not show which of the two an image is.
+
 ## Continuous Integration
 
 The CI is aware of NebulaStreams dependency management. The PR CI Job detects changes to folders relevant to dependency
@@ -126,9 +133,12 @@ patch throws all transient dependencies which would otherwise be introduced via 
 
 ### LLVM
 
-Based on the current vcpkg version. The LLVM patch simply disables all default features. This is not possible via
+Based on the current vcpkg version (22.1.8). The LLVM patch simply disables all default features. This is not possible via
 `vcpkg.json` because llvm is included via
-nautilus.
+nautilus. The remaining patches only fix install directories and disable the libomp aliases so that the port installs
+into the vcpkg layout. This port is only used when MLIR is built via vcpkg; the docker images and the nix flake use the
+prebuilt MLIR binaries from [clang-binaries](https://github.com/nebulastream/clang-binaries) (release `vmlir-22-clang22-v2`,
+MLIR 22 built with our clang 22 toolchain).
 
 ### Paho MQTT
 
@@ -137,9 +147,20 @@ The Paho MQTT C and C++ ports apply a libc++ compatibility patch. Paho's C++ cli
 non-standard specialization; the standard only mandates it for `char`, `wchar_t`, `char8_t`, `char16_t`, and
 `char32_t`. The patch stores the data as `char` instead, allowing the MQTT dependencies to build with libc++.
 
+The Paho MQTT C port (vcpkg and nix) additionally carries the fix from upstream PR
+[#1706](https://github.com/eclipse-paho/paho.mqtt.c/pull/1706) for
+[#1622](https://github.com/eclipse-paho/paho.mqtt.c/issues/1622): a QoS 1/2 publish that fails with `SOCKET_ERROR` frees
+its payload although the stored publication already owns it, so the payload is freed a second time when the session is
+cleaned up. Drop the patch once a Paho release contains the fix.
+
 ### Nautilus
 
-Nautilus is not currently on vcpkg.
+Nautilus is not in the vcpkg registry, we provide our own port pinned to a commit of
+[nebulastream/nautilus](https://github.com/nebulastream/nautilus). The port builds the MLIR, AsmJit and threaded-bytecode
+(TBC, including its copy-and-patch JIT) backends and all plugins except the GPU plugin; the bytecode (bc) and C++ backends
+are disabled. It carries two patches until they are upstream: one includes `fmt/format.h` where newer fmt versions
+require it, the other moves a by-value `std::function` argument that clang-tidy 22 otherwise reports in our code. The nix flake builds the same nautilus commit
+(`.nix/nautilus`), keep both in sync when bumping.
 
 ### libuuid
 

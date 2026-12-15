@@ -21,11 +21,13 @@
 #include <string>
 #include <system_error>
 #include <unistd.h>
+
+#include <fmt/format.h>
+#include <fmt/ostream.h>
+
 #include <Config/Config.hpp>
 #include <Util/Logger/LogLevel.hpp>
 #include <Util/Logger/impl/NesLogger.hpp>
-#include <fmt/format.h>
-#include <fmt/ostream.h>
 
 namespace NES
 {
@@ -50,13 +52,11 @@ void createSymlink(const std::filesystem::path& absoluteLogPath, const std::file
         }
     }
 
-    try
+    /// A concurrent run sharing the log directory may install the symlink first; either target is valid.
+    create_symlink(relativeLogPath, symlinkPath, errorCode);
+    if (errorCode and errorCode != std::errc::file_exists)
     {
-        create_symlink(relativeLogPath, symlinkPath);
-    }
-    catch (const std::filesystem::filesystem_error& e)
-    {
-        std::cerr << "Error creating symlink during logger setup: " << e.what() << '\n';
+        std::cerr << "Error creating symlink during logger setup: " << errorCode.message() << "\n";
     }
 }
 }
@@ -66,7 +66,7 @@ void setupLogging(const SystestConfiguration& config)
     std::filesystem::path absoluteLogPath;
     const std::filesystem::path logDir = std::filesystem::path(PATH_TO_BINARY_DIR) / "nes-systests";
 
-    if (config.logFilePath.getValue().empty())
+    if (config.logFilePath.empty())
     {
         std::error_code errorCode;
         create_directories(logDir, errorCode);
@@ -84,9 +84,8 @@ void setupLogging(const SystestConfiguration& config)
     }
     else
     {
-        absoluteLogPath = config.logFilePath.getValue();
-        const std::filesystem::path parentDir = absoluteLogPath.parent_path();
-        if (not exists(parentDir) or not is_directory(parentDir))
+        absoluteLogPath = config.logFilePath;
+        if (const std::filesystem::path parentDir = absoluteLogPath.parent_path(); not exists(parentDir) or not is_directory(parentDir))
         {
             fmt::println(std::cerr, "Error creating log file during logger setup: directory does not exist: file://{}", parentDir.string());
             std::exit(1); /// NOLINT(concurrency-mt-unsafe)

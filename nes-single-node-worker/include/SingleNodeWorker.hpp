@@ -28,7 +28,6 @@
 #include <CompositeStatisticListener.hpp>
 #include <ErrorHandling.hpp>
 #include <QueryCompiler.hpp>
-#include <QueryId.hpp>
 #include <QueryStatus.hpp>
 #include <SingleNodeWorkerConfiguration.hpp>
 #include <WorkerStatus.hpp>
@@ -63,6 +62,7 @@ public:
 
     /// Compiles the LogicalPlan and immediately starts the query asynchronously. Query execution errors are only reported
     /// during runtime of the query.
+    /// A plan with the QueryId of an earlier accepted plan is not started again, and the call returns an error.
     /// @param plan Fully Specified LogicalQueryPlan.
     /// @return QueryId which identifies the started query
     [[nodiscard]] std::expected<QueryId, Exception> startQuery(LogicalPlan plan) noexcept;

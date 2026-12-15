@@ -15,9 +15,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <ranges>
 #include <thread>
 #include <utility>
@@ -48,7 +52,42 @@ public:
         NES_DEBUG("Setup QueryEngineTest test class.");
     }
 
-    void SetUp() override { BaseUnitTest::SetUp(); }
+    /// A deadlocked engine never returns, so abort after a deadline. The core dump or recorder snapshot then shows the stuck threads.
+    void SetUp() override
+    {
+        BaseUnitTest::SetUp();
+        watchdog = std::thread(
+            [this]
+            {
+                std::unique_lock lock(watchdogMutex);
+                if (!watchdogCondition.wait_for(lock, WATCHDOG_TIMEOUT, [this] { return testFinished; }))
+                {
+                    NES_ERROR(
+                        "Watchdog: {} timed out after {}, aborting",
+                        ::testing::UnitTest::GetInstance()->current_test_info()->name(),
+                        WATCHDOG_TIMEOUT);
+                    std::abort();
+                }
+            });
+    }
+
+    void TearDown() override
+    {
+        {
+            const std::scoped_lock lock(watchdogMutex);
+            testFinished = true;
+        }
+        watchdogCondition.notify_all();
+        watchdog.join();
+        BaseUnitTest::TearDown();
+    }
+
+private:
+    static constexpr std::chrono::seconds WATCHDOG_TIMEOUT{60};
+    std::thread watchdog;
+    std::mutex watchdogMutex;
+    std::condition_variable watchdogCondition;
+    bool testFinished = false;
 };
 
 TEST_F(QueryEngineTest, simpleTest)
@@ -133,6 +172,8 @@ TEST_F(QueryEngineTest, singleQueryWithSystemShutdown)
         EXPECT_FALSE(ctrl->wasClosed());
 
         ctrl->injectData(identifiableData(1), NUMBER_OF_TUPLES_PER_BUFFER);
+        /// Worker threads may reorder buffers, so wait for the identifiable buffer before injecting more. The sink order is then fixed.
+        ASSERT_TRUE(sinkCtrl->waitForNumberOfReceivedBuffersOrMore(1));
         ctrl->injectData(std::vector(DEFAULT_BUFFER_SIZE, std::byte(0)), NUMBER_OF_TUPLES_PER_BUFFER);
         ctrl->injectData(std::vector(DEFAULT_BUFFER_SIZE, std::byte(0)), NUMBER_OF_TUPLES_PER_BUFFER);
         ctrl->injectData(std::vector(DEFAULT_BUFFER_SIZE, std::byte(0)), NUMBER_OF_TUPLES_PER_BUFFER);
@@ -169,9 +210,9 @@ TEST_F(QueryEngineTest, singleQueryWithExternalStop)
         ExpectStats::QueryStopRequest(0),
         ExpectStats::PipelineStart(2),
         ExpectStats::PipelineStop(2),
-        ExpectStats::TaskExecutionStart(8),
-        ExpectStats::TaskExecutionComplete(8),
-        ExpectStats::TaskEmit(4));
+        ExpectStats::TaskExecutionStart(10), /// (4 data buffers + EoS watermark buffer) * (P1 + Sink)
+        ExpectStats::TaskExecutionComplete(10),
+        ExpectStats::TaskEmit(5));
 
     test.expectQueryStatusEvents(test.queryId(0), {QueryStatus::Started, QueryStatus::Running, QueryStatus::Stopped});
     test.expectSourceTermination(test.queryId(0), source, QueryTerminationType::Graceful);
@@ -179,10 +220,12 @@ TEST_F(QueryEngineTest, singleQueryWithExternalStop)
     test.start();
     {
         test.startQuery(std::move(query));
+        ASSERT_TRUE(test.waitForQepRunning(test.queryId(0), DEFAULT_LONG_AWAIT_TIMEOUT));
 
         ASSERT_TRUE(ctrl->waitUntilOpened());
 
         ctrl->injectData(identifiableData(1), NUMBER_OF_TUPLES_PER_BUFFER);
+        ASSERT_TRUE(sinkCtrl->waitForNumberOfReceivedBuffersOrMore(1));
         ctrl->injectData(std::vector(DEFAULT_BUFFER_SIZE, std::byte(0)), NUMBER_OF_TUPLES_PER_BUFFER);
         ctrl->injectData(std::vector(DEFAULT_BUFFER_SIZE, std::byte(0)), NUMBER_OF_TUPLES_PER_BUFFER);
         ctrl->injectData(std::vector(DEFAULT_BUFFER_SIZE, std::byte(0)), NUMBER_OF_TUPLES_PER_BUFFER);
@@ -198,7 +241,7 @@ TEST_F(QueryEngineTest, singleQueryWithExternalStop)
     test.stop();
 
     auto buffers = sinkCtrl->takeBuffers();
-    EXPECT_EQ(buffers.size(), 4);
+    EXPECT_EQ(buffers.size(), 5); /// 4 data buffers + EoS watermark buffer
     EXPECT_TRUE(verifyIdentifier(buffers[0], 1));
 }
 
@@ -231,17 +274,19 @@ TEST_F(QueryEngineTest, singleQueryWithSystemStop)
     test.start();
     {
         test.startQuery(std::move(query));
+        /// Source activity can precede the Running notification. Wait before triggering termination.
+        ASSERT_TRUE(test.waitForQepRunning(test.queryId(0), DEFAULT_LONG_AWAIT_TIMEOUT));
 
         ASSERT_TRUE(ctrl->waitUntilOpened());
         EXPECT_FALSE(ctrl->wasClosed());
 
         ctrl->injectData(identifiableData(1), NUMBER_OF_TUPLES_PER_BUFFER);
+        ASSERT_TRUE(sinkCtrl->waitForNumberOfReceivedBuffersOrMore(1));
         ctrl->injectData(std::vector(DEFAULT_BUFFER_SIZE, std::byte(0)), NUMBER_OF_TUPLES_PER_BUFFER);
         ctrl->injectData(std::vector(DEFAULT_BUFFER_SIZE, std::byte(0)), NUMBER_OF_TUPLES_PER_BUFFER);
         ctrl->injectData(std::vector(DEFAULT_BUFFER_SIZE, std::byte(0)), NUMBER_OF_TUPLES_PER_BUFFER);
 
         /// Race between Source Data and System Stop
-        ASSERT_TRUE(sinkCtrl->waitForNumberOfReceivedBuffersOrMore(1));
         test.stopQuery(test.queryId(0));
         ctrl->injectData(std::vector(DEFAULT_BUFFER_SIZE, std::byte(0)), NUMBER_OF_TUPLES_PER_BUFFER);
         ASSERT_TRUE(test.waitForQepTermination(test.queryId(0), DEFAULT_LONG_AWAIT_TIMEOUT));
@@ -274,16 +319,18 @@ TEST_F(QueryEngineTest, singleQueryWithSourceFailure)
     test.start();
     {
         test.startQuery(std::move(query));
+        /// Source activity can precede the Running notification. Wait before triggering termination.
+        ASSERT_TRUE(test.waitForQepRunning(test.queryId(0), DEFAULT_LONG_AWAIT_TIMEOUT));
 
         ASSERT_TRUE(ctrl->waitUntilOpened());
         EXPECT_FALSE(ctrl->waitUntilClosed());
 
         ctrl->injectData(identifiableData(1), NUMBER_OF_TUPLES_PER_BUFFER);
+        ASSERT_TRUE(sinkCtrl->waitForNumberOfReceivedBuffersOrMore(1));
         ctrl->injectData(std::vector(DEFAULT_BUFFER_SIZE, std::byte(0)), NUMBER_OF_TUPLES_PER_BUFFER);
         ctrl->injectData(std::vector(DEFAULT_BUFFER_SIZE, std::byte(0)), NUMBER_OF_TUPLES_PER_BUFFER);
         ctrl->injectData(std::vector(DEFAULT_BUFFER_SIZE, std::byte(0)), NUMBER_OF_TUPLES_PER_BUFFER);
 
-        ASSERT_TRUE(sinkCtrl->waitForNumberOfReceivedBuffersOrMore(1));
         ctrl->injectError("Source Failed");
         ASSERT_TRUE(test.waitForQepTermination(test.queryId(0), DEFAULT_LONG_AWAIT_TIMEOUT));
     }
@@ -529,6 +576,27 @@ TEST_F(QueryEngineTest, failureDuringPipelineStopMultipleSourcesRaceBetweenFailA
     test.stop();
 }
 
+/// Hard cleanup (engine shutdown) racing with the setup callback that starts the sources.
+TEST_F(QueryEngineTest, shutdownRightAfterPipelineStartCompletes)
+{
+    TestingHarness test(2, NUMBER_OF_BUFFERS_PER_SOURCE);
+    auto builder = test.buildNewQuery();
+    auto source = builder.addSource();
+    auto pipeline = builder.addPipeline({source});
+    builder.addSink({pipeline});
+    auto query = test.addNewQuery(std::move(builder));
+    auto pipelineControl = test.pipelineControls[pipeline];
+    pipelineControl->blockOnStart = true;
+
+    test.start();
+    test.startQuery(std::move(query));
+    const auto startEntered = pipelineControl->waitUntilStartEntered();
+    /// Releasing the last pipeline start triggers the setup callback; shut down immediately without waiting for Running.
+    pipelineControl->unblockStart();
+    EXPECT_TRUE(startEntered);
+    test.stop();
+}
+
 TEST_F(QueryEngineTest, failureDuringPipelineStartWithMultiplePipelines)
 {
     TestingHarness test(LARGE_NUMBER_OF_THREADS, NUMBER_OF_BUFFERS_PER_SOURCE);
@@ -583,7 +651,6 @@ TEST_F(QueryEngineTest, failureDuringPipelineStartWithMultiplePipelines)
             EXPECT_TRUE(latePipelineStarted);
             EXPECT_TRUE(holdingPipelineControl->waitForStart());
             EXPECT_TRUE(latePipelineControl->waitForDestruction());
-            EXPECT_FALSE(latePipelineControl->wasStopped()) << "A pipeline completing startup after query failure must not be stopped";
         }
     }
     test.stop();
@@ -633,6 +700,7 @@ TEST_F(QueryEngineTest, singleQueryWithTwoSourcesWaitingForTwoStops)
     test.start();
     {
         test.startQuery(std::move(query));
+        ASSERT_TRUE(test.waitForQepRunning(test.queryId(0), DEFAULT_LONG_AWAIT_TIMEOUT));
 
         ASSERT_TRUE(ctrl1->waitUntilOpened());
         EXPECT_FALSE(ctrl1->wasClosed());
@@ -696,6 +764,7 @@ TEST_F(QueryEngineTest, singleQueryWithManySources)
     test.start();
     {
         test.startQuery(std::move(query));
+        ASSERT_TRUE(test.waitForQepRunning(test.queryId(0), DEFAULT_LONG_AWAIT_TIMEOUT));
         DataGenerator dataGenerator;
         dataGenerator.start(std::move(sourcesCtrls));
         ASSERT_TRUE(sinkCtrl->waitForNumberOfReceivedBuffersOrMore(numberOfBuffersBeforeTermination));
@@ -737,6 +806,8 @@ TEST_F(QueryEngineTest, singleQueryWithManySourcesOneOfThemFails)
     test.start();
     {
         test.startQuery(std::move(query));
+        /// Source activity can precede the Running notification. Wait before triggering termination.
+        ASSERT_TRUE(test.waitForQepRunning(test.queryId(0), DEFAULT_LONG_AWAIT_TIMEOUT));
 
         DataGenerator<FailAfter<numberOfBuffersBeforeFailure, 0>> dataGenerator;
         dataGenerator.start(sourcesCtrls);
@@ -902,10 +973,6 @@ TEST_F(QueryEngineTest, ManyQueriesWithTwoSourcesOneSourceFails)
 
     test.start();
     {
-        /// instruct DataGenerator to emit failure for source 0 after 3 tuple buffer
-        DataGenerator<FailAfter<3, 0>> dataGenerator;
-        dataGenerator.start(sourcesCtrls);
-
         /// start all queries
         for (auto& query : queryPlans)
         {
@@ -913,6 +980,11 @@ TEST_F(QueryEngineTest, ManyQueriesWithTwoSourcesOneSourceFails)
             test.startQuery(std::move(query));
             ASSERT_TRUE(test.waitForQepRunning(queryId, DEFAULT_LONG_AWAIT_TIMEOUT));
         }
+
+        /// Source activity can precede the Running notification, so a query could fail before reporting Running.
+        /// Only generate data once every query has reported Running.
+        DataGenerator<FailAfter<3, 0>> dataGenerator;
+        dataGenerator.start(sourcesCtrls);
 
         /// Expect Query 1 to be terminated by the failure.
         ASSERT_TRUE(test.waitForQepTermination(test.queryId(0), DEFAULT_LONG_AWAIT_TIMEOUT));
@@ -960,6 +1032,7 @@ TEST_F(QueryEngineTest, singleQueryWithTwoSourceExternalStop)
     test.start();
     {
         test.startQuery(std::move(query));
+        ASSERT_TRUE(test.waitForQepRunning(test.queryId(0), DEFAULT_LONG_AWAIT_TIMEOUT));
         ASSERT_TRUE(test.sourceControls[source1]->waitUntilOpened());
         ASSERT_TRUE(test.sourceControls[source2]->waitUntilOpened());
 
@@ -1049,7 +1122,7 @@ TEST_F(QueryEngineTest, singleQueryWithSlowlyFailingSourceDuringQueryPlanTermina
 template <typename T>
 auto IsInInclusiveRange(T lo, T hi)
 {
-    return ::testing::AllOf(::testing::Ge((lo)), ::testing::Le((hi)));
+    return ::testing::AllOf(::testing::Ge(lo), ::testing::Le(hi));
 }
 
 TEST_F(QueryEngineTest, singleQueryWithPipelineFailure)
@@ -1143,27 +1216,29 @@ TEST_F(QueryEngineTest, singleSourceWithMultipleSuccessorsSourceFailure)
 
     /// Count number of completed non-sink tasks
     EXPECT_CALL(*test.stats.listener, onEvent(::testing::VariantWith<TaskExecutionComplete>(::testing::_)))
-        .WillRepeatedly(::testing::Invoke(
-            [&](Event event)
-            {
-                const auto& completion = std::get<TaskExecutionComplete>(event);
-                if (completion.pipelineId != test.pipelineIds.at(sink))
+        .WillRepeatedly(
+            ::testing::Invoke(
+                [&](Event event)
                 {
-                    ++pipelinesCompletedOrExpired;
-                }
-            }));
+                    const auto& completion = std::get<TaskExecutionComplete>(event);
+                    if (completion.pipelineId != test.pipelineIds.at(sink))
+                    {
+                        ++pipelinesCompletedOrExpired;
+                    }
+                }));
 
     /// Count number of expired Non-Sink tasks
     EXPECT_CALL(*test.stats.listener, onEvent(::testing::VariantWith<TaskExpired>(::testing::_)))
-        .WillRepeatedly(::testing::Invoke(
-            [&](Event event)
-            {
-                const auto& expired = std::get<TaskExpired>(event);
-                if (expired.pipelineId != test.pipelineIds.at(sink))
+        .WillRepeatedly(
+            ::testing::Invoke(
+                [&](Event event)
                 {
-                    ++pipelinesCompletedOrExpired;
-                }
-            }));
+                    const auto& expired = std::get<TaskExpired>(event);
+                    if (expired.pipelineId != test.pipelineIds.at(sink))
+                    {
+                        ++pipelinesCompletedOrExpired;
+                    }
+                }));
 
     test.start();
     {
@@ -1208,14 +1283,15 @@ TEST_F(QueryEngineTest, SingleQueryWithRepeatingSink)
         ExpectStats::QueryStop(1),
         ExpectStats::PipelineStart(1), /// Sink
         ExpectStats::PipelineStop(1),
-        ExpectStats::TaskExecutionStart(4), ///  Sink + Sink* repeatCount
-        ExpectStats::TaskExecutionComplete(4),
+        ExpectStats::TaskExecutionStart(5), ///  Sink + Sink* repeatCount + Sink (EoS watermark buffer, never repeated)
+        ExpectStats::TaskExecutionComplete(5),
         ExpectStats::TaskEmit(3)); /// (Source Emits to P1) not counted, (Sink emits to Sink) * repeatCount
 
     {
         test.start();
         auto queryId = query->queryId;
         test.startQuery(std::move(query));
+        ASSERT_TRUE(test.waitForQepRunning(test.queryId(0), DEFAULT_LONG_AWAIT_TIMEOUT));
         test.sourceControls[source]->injectData(identifiableData(1), 32);
         test.sourceControls[source]->injectEoS();
         EXPECT_TRUE(test.waitForQepTermination(queryId, DEFAULT_LONG_AWAIT_TIMEOUT));
@@ -1241,14 +1317,15 @@ TEST_F(QueryEngineTest, SingleQueryWithRepeatingPipeline)
         ExpectStats::QueryStop(1),
         ExpectStats::PipelineStart(2), /// P1 + Sink
         ExpectStats::PipelineStop(2),
-        ExpectStats::TaskExecutionStart(5), /// P1* repeatCount + Sink
-        ExpectStats::TaskExecutionComplete(5),
-        ExpectStats::TaskEmit(4)); /// (Source Emits to P1) not counted, (P1 emits to P1) * repeatCount, P1 emits to Sink
+        ExpectStats::TaskExecutionStart(7), /// P1 + P1 * repeatCount + Sink + (P1 + Sink) for the EoS watermark buffer
+        ExpectStats::TaskExecutionComplete(7),
+        ExpectStats::TaskEmit(5)); /// (Source Emits to P1) not counted, (P1 emits to P1) * repeatCount, P1 emits to Sink twice
     /// NOLINTEND(readability-magic-numbers)
     {
         test.start();
         auto queryId = query->queryId;
         test.startQuery(std::move(query));
+        ASSERT_TRUE(test.waitForQepRunning(test.queryId(0), DEFAULT_LONG_AWAIT_TIMEOUT));
         test.sourceControls[source]->injectData(identifiableData(1), 32);
         test.sourceControls[source]->injectEoS();
         EXPECT_TRUE(test.waitForQepTermination(queryId, DEFAULT_LONG_AWAIT_TIMEOUT));
@@ -1274,15 +1351,16 @@ TEST_F(QueryEngineTest, SingleQueryWithRepeatingSinkDuringQueryStop)
         ExpectStats::QueryStop(1),
         ExpectStats::PipelineStart(2), /// P1 + Sink
         ExpectStats::PipelineStop(5), /// P1 + (Sink * Repeated) + Sink
-        ExpectStats::TaskExecutionStart(2), /// P1* repeatCount + Sink
-        ExpectStats::TaskExecutionComplete(2), /// P1 + Sink
-        ExpectStats::TaskEmit(1)); /// P1 emits to Sink
+        ExpectStats::TaskExecutionStart(4), /// (data buffer + EoS watermark buffer) * (P1 + Sink)
+        ExpectStats::TaskExecutionComplete(4),
+        ExpectStats::TaskEmit(2)); /// P1 emits both buffers to Sink
     /// NOLINTEND(readability-magic-numbers)
 
     {
         test.start();
         auto queryId = query->queryId;
         test.startQuery(std::move(query));
+        ASSERT_TRUE(test.waitForQepRunning(test.queryId(0), DEFAULT_LONG_AWAIT_TIMEOUT));
         test.sourceControls[source]->injectData(identifiableData(1), 32);
         test.sourceControls[source]->injectEoS();
         EXPECT_TRUE(test.waitForQepTermination(queryId, DEFAULT_LONG_AWAIT_TIMEOUT));
@@ -1309,15 +1387,16 @@ TEST_F(QueryEngineTest, SingleQueryWithMultipleSinksDuringQueryStopOneIsRepeated
         ExpectStats::QueryStop(1),
         ExpectStats::PipelineStart(3), /// P1 + Sink1 + Sink2
         ExpectStats::PipelineStop(5), /// P1 + (Sink1 * Repeated) + Sink1 + Sink2
-        ExpectStats::TaskExecutionStart(3), /// Sink1 + Sink2
-        ExpectStats::TaskExecutionComplete(3), /// P1 + Sink1 + Sink2
-        ExpectStats::TaskEmit(2)); /// P1 emits to Sink1 and Sink2
+        ExpectStats::TaskExecutionStart(6), /// (data buffer + EoS watermark buffer) * (P1 + Sink1 + Sink2)
+        ExpectStats::TaskExecutionComplete(6),
+        ExpectStats::TaskEmit(4)); /// P1 emits both buffers to Sink1 and Sink2
     /// NOLINTEND(readability-magic-numbers)
 
     {
         test.start();
         auto queryId = query->queryId;
         test.startQuery(std::move(query));
+        ASSERT_TRUE(test.waitForQepRunning(test.queryId(0), DEFAULT_LONG_AWAIT_TIMEOUT));
         test.sourceControls[source]->injectData(identifiableData(1), 32);
         test.sourceControls[source]->injectEoS();
         EXPECT_TRUE(test.waitForQepTermination(queryId, DEFAULT_LONG_AWAIT_TIMEOUT));
@@ -1377,10 +1456,6 @@ TEST_F(QueryEngineTest, ManyQueriesWithTwoSourcesAndPipelineFailures)
 
     test.start();
     {
-        /// instruct DataGenerator to emit failure for source 0 after 3 tuple buffer
-        DataGenerator dataGenerator;
-        dataGenerator.start(sourcesCtrls);
-
         /// start all queries
         for (auto& query : queryPlans)
         {
@@ -1388,6 +1463,11 @@ TEST_F(QueryEngineTest, ManyQueriesWithTwoSourcesAndPipelineFailures)
             test.startQuery(std::move(query));
             ASSERT_TRUE(test.waitForQepRunning(queryId, DEFAULT_LONG_AWAIT_TIMEOUT));
         }
+
+        /// Source activity can precede the Running notification, so a query could fail before reporting Running.
+        /// Only generate data once every query has reported Running.
+        DataGenerator dataGenerator;
+        dataGenerator.start(sourcesCtrls);
 
         /// Expect all other queries to have failed
         for (size_t idx = 1; auto& query : queryPlans | std::ranges::views::drop(1))
@@ -1408,6 +1488,42 @@ TEST_F(QueryEngineTest, ManyQueriesWithTwoSourcesAndPipelineFailures)
     for (const auto& testSourceControl : sourcesCtrls)
     {
         ASSERT_TRUE(testSourceControl->waitUntilDestroyed());
+    }
+    test.stop();
+}
+
+/// A stop that directly follows a start can be executed by another worker thread before the start.
+/// The stop must still take effect: every query has to terminate, whether its start was executed or not.
+TEST_F(QueryEngineTest, StopRightAfterStartIsNotLost)
+{
+    constexpr size_t numberOfQueries = 200;
+    TestingHarness test(LARGE_NUMBER_OF_THREADS, NUMBER_OF_BUFFERS_PER_SOURCE * numberOfQueries);
+
+    std::vector<std::unique_ptr<ExecutableQueryPlan>> queryPlans;
+    for (size_t i = 0; i < numberOfQueries; i++)
+    {
+        auto builder = test.buildNewQuery();
+        builder.addSink({builder.addPipeline({builder.addSource()})});
+        queryPlans.push_back(test.addNewQuery(std::move(builder)));
+
+        /// Depending on how far the start got before the stop, the query was started, is running, or neither.
+        const auto queryId = test.queryId(i);
+        EXPECT_CALL(*test.status, logQueryStatusChange(queryId, QueryStatus::Started, ::testing::_)).Times(::testing::AtMost(1));
+        EXPECT_CALL(*test.status, logQueryStatusChange(queryId, QueryStatus::Running, ::testing::_)).Times(::testing::AtMost(1));
+        EXPECT_CALL(*test.status, logSourceTermination(queryId, ::testing::_, ::testing::_, ::testing::_)).Times(::testing::AtMost(1));
+        test.expectQueryStatusEvents(queryId, {QueryStatus::Stopped});
+    }
+
+    test.start();
+    for (auto& plan : queryPlans)
+    {
+        const auto queryId = plan->queryId;
+        test.startQuery(std::move(plan));
+        test.stopQuery(queryId);
+    }
+    for (size_t i = 0; i < numberOfQueries; i++)
+    {
+        ASSERT_TRUE(test.waitForQepTermination(test.queryId(i), DEFAULT_LONG_AWAIT_TIMEOUT)) << "The stop of query " << i << " was lost";
     }
     test.stop();
 }

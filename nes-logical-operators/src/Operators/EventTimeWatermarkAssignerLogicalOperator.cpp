@@ -27,7 +27,6 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
-#include <Configurations/Descriptor.hpp>
 #include <DataTypes/TimeUnit.hpp>
 #include <Functions/LogicalFunction.hpp>
 #include <Identifiers/Identifiers.hpp>
@@ -172,8 +171,9 @@ Windowing::TimeUnit EventTimeWatermarkAssignerLogicalOperator::getUnit() const
 Reflected Reflector<TypedLogicalOperator<EventTimeWatermarkAssignerLogicalOperator>>::operator()(
     const TypedLogicalOperator<EventTimeWatermarkAssignerLogicalOperator>& op, const ReflectionContext& context) const
 {
-    return context.reflect(detail::ReflectedEventTimeWatermarkAssignerLogicalOperator{
-        .operatorId = op.getId(), .onField = op->getOnField(), .timeUnit = op->getUnit()});
+    return context.reflect(
+        detail::ReflectedEventTimeWatermarkAssignerLogicalOperator{
+            .operatorId = op.getId(), .onField = op->getOnField(), .timeUnit = op->getUnit()});
 }
 
 Unreflector<TypedLogicalOperator<EventTimeWatermarkAssignerLogicalOperator>>::Unreflector(ContextType operatorMapping)

@@ -62,7 +62,7 @@ private:
     std::vector<ConfigurationOverride> local;
 };
 
-/// An EXPLAIN answers with the plan it prints, so an expected error is rejected.
+/// An EXPLAIN returns the plan it prints, so an expected error is rejected.
 ExpectedPlan expectedPlan(const Expectation& expected)
 {
     if (const auto* lines = std::get_if<ExpectedRows>(&expected))
@@ -143,12 +143,13 @@ public:
         /// One statement per pairing of overrides, as for a normal query statement.
         for (auto& alternative : blockOverrides)
         {
-            statements.emplace_back(DifferentialStatement{
-                .firstSql = firstSql,
-                .firstId = firstId,
-                .secondSql = secondSql,
-                .secondId = secondId,
-                .overrides = std::move(alternative)});
+            statements.emplace_back(
+                DifferentialStatement{
+                    .firstSql = firstSql,
+                    .firstId = firstId,
+                    .secondSql = secondSql,
+                    .secondId = secondId,
+                    .overrides = std::move(alternative)});
         }
     }
 

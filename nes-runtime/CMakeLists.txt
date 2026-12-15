@@ -16,9 +16,9 @@ include(${PROJECT_SOURCE_DIR}/cmake/PluginRegistrationUtil.cmake)
 include_directories(tests/include)
 
 # Add interface library
-add_library(nes-runtime-interface INTERFACE)
-target_include_directories(nes-runtime-interface INTERFACE interface)
-target_link_libraries(nes-runtime-interface INTERFACE nes-configurations nes-query-engine-interface nes-query-compiler-interface nes-network-interface)
+add_library(nes-runtime-interface interface/Configuration/WorkerConfiguration.cpp)
+target_include_directories(nes-runtime-interface PUBLIC interface)
+target_link_libraries(nes-runtime-interface PUBLIC nes-configurations nes-query-engine-interface nes-query-compiler-interface nes-network-interface)
 
 # Set Sources and Headers
 add_subdirectory(src)
@@ -30,6 +30,7 @@ target_link_libraries(nes-runtime PUBLIC nes-common nes-logical-operators nes-ph
 target_include_directories(nes-runtime PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include/nebulastream/>)
+nautilus_inline(nes-runtime)
 
 # folly
 include(CMakeFindDependencyMacro)

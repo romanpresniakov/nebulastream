@@ -54,6 +54,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest-assertion-result.h>
 #include <gtest/gtest.h>
+#include <BackpressureManager.hpp>
 #include <CompiledQueryPlan.hpp>
 #include <ErrorHandling.hpp>
 #include <ExecutablePipelineStage.hpp>
@@ -61,7 +62,6 @@
 #include <Interfaces.hpp>
 #include <QueryEngine.hpp>
 #include <QueryEngineStatisticListener.hpp>
-#include <QueryId.hpp>
 #include <QueryStatus.hpp>
 #include <RunningQueryPlan.hpp>
 #include <Task.hpp>
@@ -105,12 +105,8 @@ struct ExpectStats
     { \
         size_t lower; \
         size_t upper; \
-        Name(size_t lower, size_t upper) : lower(lower), upper(upper) \
-        { \
-        } \
-        Name(size_t exact) : lower(exact), upper(exact) \
-        { \
-        } \
+        Name(size_t lower, size_t upper) : lower(lower), upper(upper) { } \
+        Name(size_t exact) : lower(exact), upper(exact) { } \
     }; \
 \
     void apply(Name v) \
@@ -176,7 +172,11 @@ struct TestWorkEmitter : WorkEmitter
     MOCK_METHOD(
         bool,
         emitWork,
-        (QueryId, const std::shared_ptr<RunningQueryPlanNode>&, TupleBuffer, TaskCallback, PipelineExecutionContext::ContinuationPolicy),
+        (const QueryId&,
+         const std::shared_ptr<RunningQueryPlanNode>&,
+         TupleBuffer,
+         TaskCallback,
+         PipelineExecutionContext::ContinuationPolicy),
         (override));
     MOCK_METHOD(void, emitPipelineStart, (QueryId, const std::shared_ptr<RunningQueryPlanNode>&, TaskCallback), (override));
     MOCK_METHOD(void, emitPendingPipelineStop, (QueryId, std::shared_ptr<RunningQueryPlanNode>, TaskCallback), (override));
@@ -325,8 +325,9 @@ struct TestPipeline final : ExecutablePipelineStage
         const size_t maxRepeats = controller->repeatCount.load();
         if (maxRepeats > 0)
         {
-            /// Get current repeat count from creation timestamp
-            const uint64_t currentRepeatCount = inputTupleBuffer.getWatermark().getRawValue();
+            /// The repeat count is kept in the watermark field; data buffers from sources start without a watermark.
+            const auto watermark = inputTupleBuffer.getWatermark().getRawValue();
+            const uint64_t currentRepeatCount = watermark == Timestamp::INVALID_VALUE ? 0 : watermark;
             if (currentRepeatCount < maxRepeats)
             {
                 auto copiedBuffer = deepCopyBuffer(inputTupleBuffer, *pipelineExecutionContext.getBufferManager());
@@ -347,9 +348,7 @@ protected:
 
 struct TestSinkController
 {
-    explicit TestSinkController(BackpressureController backpressureController) : backpressureController(std::move(backpressureController))
-    {
-    }
+    explicit TestSinkController(ExternalBackpressureVoter backpressureVoter) : backpressureVoter(std::move(backpressureVoter)) { }
 
     /// Waits for *at least* `numberOfExpectedBuffers`
     testing::AssertionResult waitForNumberOfReceivedBuffersOrMore(size_t numberOfExpectedBuffers);
@@ -379,7 +378,7 @@ struct TestSinkController
     std::atomic<size_t> repeatCount = 0;
     std::atomic<size_t> repeatCountDuringStop = 0;
 
-    BackpressureController backpressureController;
+    ExternalBackpressureVoter backpressureVoter;
 
 private:
     folly::Synchronized<std::vector<TupleBuffer>, std::mutex> receivedBuffers;
@@ -406,8 +405,9 @@ public:
         const size_t maxRepeats = controller->repeatCount.load();
         if (maxRepeats > 0)
         {
-            /// Get current repeat count from creation timestamp
-            const uint64_t currentRepeatCount = inputBuffer.getWatermark().getRawValue();
+            /// The repeat count is kept in the watermark field; data buffers from sources start without a watermark.
+            const auto watermark = inputBuffer.getWatermark().getRawValue();
+            const uint64_t currentRepeatCount = watermark == Timestamp::INVALID_VALUE ? 0 : watermark;
             if (currentRepeatCount < maxRepeats)
             {
                 auto copiedBuffer = deepCopyBuffer(inputBuffer, *bufferProvider);
@@ -458,7 +458,7 @@ private:
 };
 
 std::tuple<std::shared_ptr<ExecutablePipeline>, std::shared_ptr<TestSinkController>>
-createSinkPipeline(PipelineId id, BackpressureController backpressureController, std::shared_ptr<AbstractBufferProvider> bm);
+createSinkPipeline(PipelineId id, ExternalBackpressureVoter backpressureVoter, std::shared_ptr<AbstractBufferProvider> bm);
 
 std::tuple<std::shared_ptr<ExecutablePipeline>, std::shared_ptr<TestPipelineController>>
 createPipeline(PipelineId id, const std::vector<std::shared_ptr<ExecutablePipeline>>& successors);
@@ -536,6 +536,7 @@ struct TestingHarness
     std::vector<QueryId> queryIds;
     OriginId::Underlying lastOriginIdCounter = INITIAL<OriginId>.getRawValue();
     PipelineId::Underlying lastPipelineIdCounter = INITIAL<PipelineId>.getRawValue();
+    QueryId::Underlying lastQueryIdCounter = INITIAL<QueryId>.getRawValue();
 
     QueryPlanBuilder::identifier_t lastIdentifier = 0;
     std::unordered_map<QueryPlanBuilder::identifier_t, ExecutablePipelineStage*> stages;

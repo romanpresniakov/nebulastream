@@ -1,4 +1,9 @@
-{ pkgs }:
+{
+  pkgs,
+  mlirVersion,
+  mlirRelease,
+  mlirAssetPrefix,
+}:
 let
   lib = pkgs.lib;
   stdenv = pkgs.stdenvNoCC;
@@ -25,38 +30,38 @@ let
   hashes = {
     x64 = {
       none = {
-        libcxx = "0a252bf34873dd068d98ca0ee30866f949ac855142502fb7d79e77494e82ee4c";
-        libstdcxx = "5a3a1b41e847aad5ff7bdbb3cbdf9a156200a0fc8fb3e77144edf2af871f4481";
+        libcxx = "e5c602ca1682f9c5082babd602db4ab9dfe20469e353c3a9bd1778c7fc6d7b68";
+        libstdcxx = "305b0732ebbc4068dbb7c8066c8d613b2bbd2daf9a91b1a82fc9bb1d1b8a9791";
       };
       address = {
-        libcxx = "1c8d988505211703203ed707942eb1ea0967b6f56f6f50e6ff7cbc179d4c5f18";
-        libstdcxx = "5e8ad701a13f79a88c7a1700be812a4627e4532c03ed6408bffab67bb3294dc1";
+        libcxx = "6975df27dbd1f93c5616e5140cbc669b6af3122d3b31ef047b8723cb0a38362a";
+        libstdcxx = "5c6177d3c15a35a78cb0bff7a839f0e3ffeec326f312156463ad0219e0577d76";
       };
       thread = {
-        libcxx = "46ebfd5e0de062442fc315c7ca3c08c089b3fe83515ecc5c1f8a88166b88d2d5";
-        libstdcxx = "1ca03576341cd0be6664bb709690c4a3eb395deddc2aca2ed5d17e21594d23fc";
+        libcxx = "6915cb6a608317e8d0a0ce612fbcb1c1bf7661250dae2f3fcef9c6a1b0f28aac";
+        libstdcxx = "c66d01f0f07e863cad316bc25a88bb85922d6c242204ef5b47cadd02385e1eb4";
       };
       undefined = {
-        libcxx = "b295d56ba321c8af7685ebdc0a46824893e2aa426ae8b2e99df8668992fcaef7";
-        libstdcxx = "90a5ee715003b81ee21ee4e540da4201c451bd099b3f668616976cfa84fe67fd";
+        libcxx = "8505009bd11ad06ad09774b72d7fb3dde723659584894843930bb250cf121a82";
+        libstdcxx = "4ee6371d796a9955f09a003b0e702ae08dee2a781d1d450f17c1ada9cfee2317";
       };
     };
     arm64 = {
       none = {
-        libcxx = "4ad7b0a52396f422f0ab1a0c443a573bf2038f7a062435d01f64073af21d4f04";
-        libstdcxx = "132ad62eeb7842c030419dfc2cdd01b3c1ecfaeca98c06e0096fdb27504a7805";
+        libcxx = "19c8f352522f33cb38191b676c6d998c222f19977fd7f13a083bc2cc0f77f992";
+        libstdcxx = "1ce1a977b591866b306d25da30e72e80e9d1f48d74f35121815a42fc5ea53afe";
       };
       address = {
-        libcxx = "35989e505e8210306d18dfc2386ba44b68873ca616ddc2f6136e969b98c1bcb2";
-        libstdcxx = "115ae6bfc52db379a2b812bb834924864e19d5a6f8ac6eb77469e6141c69296c";
+        libcxx = "b1fcb5d69ba3f2bf6dc51331ae065c40ff4c60ce9b27d745f22163d385e26b59";
+        libstdcxx = "0284ec68d4f1b1a0b94cb7a094644942e74a4de9c1a4ac9c5a64c98d6ed4aead";
       };
       thread = {
-        libcxx = "2367380acd49dcb816b442b0129adf89112f2479bf37b5be9d322ca9be11c73f";
-        libstdcxx = "2f42a72b7fc049cd44fd61208f44b1f4e18df703cf98dfd8bede465beb4a6214";
+        libcxx = "0c3f02a9adc130bfdcd4fcbf7f71e48f7bc8204c2dd66a4de6caae7b63130f9f";
+        libstdcxx = "07c584ff853dadd67e16b1348034e3d3f2316c0061cedf2fce5b9ef99785efa0";
       };
       undefined = {
-        libcxx = "a602dab26489d6ce70aeb6335e09669fb17e7b1d4a73b098607b22fbbcb95dd1";
-        libstdcxx = "4ea40f9f06f24572276fe8ff7862e11500f0c1ddff06197a66e8c02d80169bd2";
+        libcxx = "0e1ae82c53670fc3f0434fa3e7f25b5d62df027a63f286f3fe68610878e9ac70";
+        libstdcxx = "bd47ca6b55bb3f85b5ce3df6198f70be4a2787cee03624d3391d45fcfde5afd4";
       };
     };
   };
@@ -78,11 +83,11 @@ let
     { sanitizer, stdlib }:
     let
       hash = hashFor { inherit sanitizer stdlib; };
-      url = "https://github.com/nebulastream/clang-binaries/releases/download/vmlir-21-v7/nes-llvm-21-v3-${arch}-${sanitizer}-${stdlib}.tar.zstd";
+      url = "https://github.com/nebulastream/clang-binaries/releases/download/${mlirRelease}/${mlirAssetPrefix}-${arch}-${sanitizer}-${stdlib}.tar.zstd";
     in
     stdenv.mkDerivation {
       pname = "nes-mlir";
-      version = "21";
+      version = mlirVersion;
 
       src = pkgs.fetchurl {
         inherit url;

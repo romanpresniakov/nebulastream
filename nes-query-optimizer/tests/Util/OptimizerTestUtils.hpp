@@ -17,6 +17,7 @@
 #include <vector>
 #include <DataTypes/UnboundField.hpp>
 #include <Identifiers/Identifier.hpp>
+#include <Identifiers/Identifiers.hpp>
 #include <Operators/LogicalOperator.hpp>
 #include <Operators/LogicalOperatorFwd.hpp>
 #include <Operators/Sinks/SinkLogicalOperator.hpp>
@@ -24,9 +25,8 @@
 #include <Plans/LogicalPlan.hpp>
 #include <Schema/Schema.hpp>
 #include <Schema/SchemaFwd.hpp>
-#include <Sinks/SinkCatalog.hpp>
 #include <Sinks/SinkDescriptor.hpp>
-#include <Sources/SourceCatalog.hpp>
+#include <Sources/LogicalSource.hpp>
 #include <Sources/SourceDescriptor.hpp>
 
 namespace NES
@@ -44,6 +44,8 @@ public:
     createSource(std::string name, const Schema<UnqualifiedUnboundField, Ordered>& schema);
     TypedLogicalOperator<SourceDescriptorLogicalOperator> createSource(std::string name, const std::vector<std::string>& fieldNames);
     SourceDescriptor createSourceDescriptor(const Identifier& identifier, const Schema<UnqualifiedUnboundField, Ordered>& schema);
+    SourceDescriptor createSourceDescriptor(PhysicalSourceId id, const LogicalSource& logicalSource);
+    SinkDescriptor createAnonymousSinkDescriptor(SinkId id);
 
 
     TypedLogicalOperator<SinkLogicalOperator>
@@ -53,9 +55,5 @@ public:
     LogicalPlan createPlan(LogicalOperator sink);
     LogicalPlan createPlan(std::vector<LogicalOperator> sink);
     SinkDescriptor createSinkDescriptor(const Identifier& sinkName, const Schema<UnqualifiedUnboundField, Ordered>& schema);
-
-private:
-    SourceCatalog sourceCatalog;
-    SinkCatalog sinkCatalog;
 };
 }

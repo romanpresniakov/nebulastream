@@ -25,7 +25,7 @@
 #   Layer 2 — preset for the cli/repl/MQTT-style suites:
 #     nes_distributed_setup_file, nes_distributed_teardown_file
 #     nes_distributed_setup, nes_distributed_teardown
-#     setup_distributed
+#     setup_distributed, nes_distributed_start
 #     docker_nes_cli, wait_until_status [--require-healthy <regex>]
 #                                            (used by cli/MQTT* suites)
 #
@@ -38,6 +38,8 @@
 # (bats injects `bats_load_library`). They are resolved via BATS_LIB_PATH, which
 # CMake's CheckTestUtilities.cmake sets after verifying they're installed.
 if declare -F bats_load_library >/dev/null 2>&1; then
+    # wait_until_status uses `run --separate-stderr`, which bats supports from 1.5.0 on.
+    bats_require_minimum_version 1.5.0
     bats_load_library bats-support
     bats_load_library bats-assert
     bats_load_library bats-file
@@ -55,6 +57,18 @@ nes_require_env() {
   fi
 }
 
+# GNU tail exits as soon as the reader of its output is gone. uutils' tail, the default
+# since Ubuntu 25.10 (which installs GNU tail as gnutail), checks that only after a second
+# without events on the followed file, and every open of or write to the file is an event.
+nes_require_gnu_tail() {
+  NES_GNU_TAIL=$(command -v gnutail || command -v tail)
+  if ! "$NES_GNU_TAIL" --version 2>/dev/null | grep -q "GNU coreutils"; then
+    echo "ERROR: the tests need GNU tail (gnutail or tail), found: $("$NES_GNU_TAIL" --version 2>&1 | head -1)" >&2
+    exit 1
+  fi
+  export NES_GNU_TAIL
+}
+
 nes_require_executable() {
   local path="$1"
   if [ ! -f "$path" ]; then
@@ -64,25 +78,6 @@ nes_require_executable() {
   if [ ! -x "$path" ]; then
     echo "ERROR: file is not executable: $path" >&2
     exit 1
-  fi
-}
-
-assert_file_line_count() {
-  local file="$1"
-  local expected="$2"
-  local flag="${3:-}"
-  assert_file_exists "$file"
-  if [ -n "$flag" ] && [ "$flag" != "--ignore-empty-lines" ]; then
-    fail "unknown assert_file_line_count flag: $flag"
-  fi
-  local actual
-  if [ "$flag" = "--ignore-empty-lines" ]; then
-    actual=$(grep -c . "$file" || true)
-  else
-    actual=$(wc -l < "$file")
-  fi
-  if [ "$actual" -ne "$expected" ]; then
-    fail "expected file $file to have $expected lines but has $actual"
   fi
 }
 
@@ -142,6 +137,14 @@ nes_cleanup_leaked_resources() {
   docker images "${filter_args[@]}" -q | xargs -r docker image rm -f 2>/dev/null || true
 }
 
+# Each image build adds a copy of its binary to the Docker build cache, which CI cannot afford.
+# Opt-in, because this removes the whole build cache of the Docker daemon, which others may use.
+nes_prune_build_cache() {
+  if [ "${NES_PRUNE_DOCKER_BUILD_CACHE:-}" = "true" ]; then
+    docker builder prune -af > /dev/null
+  fi
+}
+
 # Build a worker-style image (FROM $NES_RUNTIME_BASE_IMAGE, COPY <bin>, ENTRYPOINT <bin>).
 # Exports the resulting image tag under the env var named in arg1.
 nes_build_runtime_image() {
@@ -160,6 +163,7 @@ nes_build_runtime_image() {
     ENTRYPOINT ["$container_bin"]
 EOF
   rm -rf "$ctx"
+  nes_prune_build_cache
   export "$image_var=$image_tag"
 }
 
@@ -180,6 +184,7 @@ nes_build_app_image() {
     COPY $container_bin /usr/bin
 EOF
   rm -rf "$ctx"
+  nes_prune_build_cache
   export "$image_var=$image_tag"
 }
 
@@ -283,6 +288,7 @@ nes_distributed_setup_file() {
   nes_require_env NES_RUNTIME_BASE_IMAGE
   nes_require_executable "$NES_WORKER"
   nes_require_executable "$bin_path"
+  nes_require_gnu_tail
 
   # Per-test images use random suffixes so parallel checkouts don't collide.
   # Docker's COPY layer is content-addressed, so unchanged binaries hit cache.
@@ -313,6 +319,8 @@ nes_distributed_setup() {
   # `tests/`); copying it as a subdir of TMP_DIR matches the path prefix used
   # in the @test bodies (e.g. tests/good/example.yaml).
   cp -r "$(dirname "$BATS_TEST_FILENAME")" "$TMP_DIR"
+  # Give the unprivileged nes user (uid 10000) and any host user access.
+  chmod -R a+rwX "$TMP_DIR"
   cd "$TMP_DIR" || exit
   echo "# Using TEST_DIR: $TMP_DIR" >&3
 
@@ -321,14 +329,29 @@ nes_distributed_setup() {
 
 nes_distributed_teardown() {
   docker compose down -v || true
+  if [ -n "${NES_COMPOSE_LOG_PID:-}" ]; then
+    kill "$NES_COMPOSE_LOG_PID" 2>/dev/null || true
+    wait "$NES_COMPOSE_LOG_PID" 2>/dev/null || true
+    unset NES_COMPOSE_LOG_PID
+  fi
 }
 
-# Generate docker-compose.yaml from a topology file using the suite's local
-# tests/util/create_compose.sh, then bring the stack up. Assumes the suite has
-# `cd`'d into a working directory containing tests/util/create_compose.sh.
-setup_distributed() {
-  tests/util/create_compose.sh "$1" > docker-compose.yaml
+# Create containers before attaching so the follower has services to watch,
+# including while startup waits for dependencies to become healthy.
+nes_distributed_start() {
   local compose_output exit_code=0
+  compose_output=$(docker compose create 2>&1) || exit_code=$?
+  if [ "$exit_code" -ne 0 ]; then
+    printf '%s\n' "$compose_output" > "$TEST_DIR/docker-compose.log"
+    echo "# [docker compose create] (status=$exit_code):" >&3
+    while IFS= read -r line; do echo "#   $line" >&3; done <<< "$compose_output"
+    return $exit_code
+  fi
+  # Close Bats' reporting pipe in the background process to avoid holding it open.
+  docker compose logs --follow --no-color --timestamps \
+    > "$TEST_DIR/docker-compose.log" 2>&1 3>&- &
+  NES_COMPOSE_LOG_PID=$!
+
   compose_output=$(docker compose up -d --wait 2>&1) || exit_code=$?
   if [ "$exit_code" -ne 0 ]; then
     echo "# [docker compose up] (status=$exit_code):" >&3
@@ -337,11 +360,31 @@ setup_distributed() {
   return $exit_code
 }
 
+# Generate docker-compose.yaml from a topology file using the suite's local
+# tests/util/create_compose.sh, then bring the stack up. Assumes the suite has
+# `cd`'d into a working directory containing tests/util/create_compose.sh.
+setup_distributed() {
+  tests/util/create_compose.sh "$1" > docker-compose.yaml
+  nes_distributed_start
+}
+
+# docker compose exec ends the session when its stdin reaches EOF, even while the command
+# still runs (docker/compose#10418), and stdin is closed in bats subshells. So stdin stays
+# open, without input, until the command exits: a command cannot read input from stdin.
+nes_compose_exec() {
+  "$NES_GNU_TAIL" -f /dev/null | docker compose exec "$@"
+}
+
 docker_nes_cli() {
-  # docker compose exec v2 disconnects the session when its stdin reaches EOF
-  # (docker/compose#10418). In bats subshells stdin is closed, so we pipe from
-  # tail to keep the connection alive.
-  tail -f /dev/null | docker compose exec -T nes-cli nes-cli "$@"
+  nes_compose_exec -T nes-cli nes-cli "$@"
+}
+
+docker_nes_repl() {
+  nes_compose_exec nes-repl bash -c "nes-repl -f JSON ${ADDITIONAL_NEBULI_FLAGS} </workdir/$1"
+}
+
+newest_query_id() {
+  docker_nes_cli status | jq -r '.[].id' | tail -n 1
 }
 
 wait_until_status() {
@@ -364,9 +407,9 @@ wait_until_status() {
 
   for i in $(seq 1 80); do
     sleep 1
-    run docker_nes_cli -t "$topology_file" status "$query_id"
+    run --separate-stderr docker_nes_cli -s "$topology_file" status -w 5 "$query_id"
     [ "$status" -eq 0 ]
-    query_status=$(echo "$output" | jq -r --arg query_id "$query_id" '.[] | select(.query_id == $query_id and (has("local_query_id") | not)) | .query_status')
+    query_status=$(echo "$output" | jq -r --argjson query_id "$query_id" '.[] | select(.id == $query_id) | .state')
     if [ -n "$healthy_service_regex" ]; then
       local compose_status service health matching_services=0 unhealthy_services=
       if ! compose_status=$(docker compose ps --all --format '{{.Service}} {{.Health}}'); then

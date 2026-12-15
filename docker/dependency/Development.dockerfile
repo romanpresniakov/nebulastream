@@ -44,7 +44,7 @@ RUN mkdir -p /tmp/ClangBuildAnalyzer \
     && ClangBuildAnalyzer --version
 
 # Install GDB Libc++ Pretty Printer
-RUN wget -P /usr/share/libcxx/  https://raw.githubusercontent.com/llvm/llvm-project/refs/tags/llvmorg-19.1.7/libcxx/utils/gdb/libcxx/printers.py && \
+RUN wget -P /usr/share/libcxx/  https://raw.githubusercontent.com/llvm/llvm-project/refs/tags/llvmorg-22.1.8/libcxx/utils/gdb/libcxx/printers.py && \
     cat << 'EOF' > /etc/gdb/gdbinit
 python
 import sys
@@ -145,13 +145,32 @@ RUN set -eux; \
     chmod -R a+rX /opt/nes/cargo-vendor /opt/nes/cxxbridge; \
     chmod a+r /opt/nes/cargo-vendor-config.toml
 
+# Install the repository's Python dependencies, so that its tools run offline, like the vendored crates.
+# Only pyproject.toml and uv.lock are needed: the repository's Python is not installed, it is imported from the checkout,
+# and uv.lock holds the requirements of every workspace member, which --all-packages installs.
+# The bytecode is compiled here, because the tools' user cannot write the venv;
+# uv's --compile-bytecode starts a worker per core and runs out of file descriptors on many-core hosts.
+FROM development-base AS python-builder
+COPY --from=ghcr.io/astral-sh/uv:0.9.5 /uv /usr/local/bin/uv
+COPY pyproject.toml uv.lock /tmp/python/
+RUN set -eux; \
+    cd /tmp/python; \
+    UV_PROJECT_ENVIRONMENT=/opt/nes/python-venv UV_PYTHON_DOWNLOADS=never uv sync --frozen --all-packages --no-cache --python /usr/bin/python3; \
+    /opt/nes/python-venv/bin/python -m compileall -q /opt/nes/python-venv/lib; \
+    chmod -R a+rX /opt/nes/python-venv
+
 FROM development-base
 ENV NES_CARGO_VENDOR_CONFIG=${CARGO_HOME}/config.toml
 
 # Install OpenVINO converter tools for ML inference model import.
+# The converter has to match the OpenVINO runtime version NebulaStream links against, and that release has no wheels
+# for the distribution's Python, so it runs on its own interpreter.
 ARG OPENVINO_VERSION=2025.3.0
-RUN python3 -m venv /opt/openvino && \
-    /opt/openvino/bin/pip install --no-cache-dir openvino==${OPENVINO_VERSION} && \
+ARG OPENVINO_PYTHON_VERSION=3.13
+COPY --from=ghcr.io/astral-sh/uv:0.9.5 /uv /usr/local/bin/uv
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python
+RUN uv venv --python ${OPENVINO_PYTHON_VERSION} /opt/openvino && \
+    uv pip install --no-cache --python /opt/openvino/bin/python openvino==${OPENVINO_VERSION} && \
     ln -s /opt/openvino/bin/ovc /usr/local/bin/ovc && \
     ovc --version
 
@@ -177,3 +196,7 @@ RUN apt-get update && \
 COPY --from=cargo-builder /opt/nes/cargo-vendor /opt/nes/cargo-vendor
 COPY --from=cargo-builder /opt/nes/cargo-vendor-config.toml ${NES_CARGO_VENDOR_CONFIG}
 COPY --from=cargo-builder /opt/nes/cxxbridge/bin/cxxbridge ${CARGO_HOME}/bin/cxxbridge
+
+# uv uses this venv for the root pyproject.toml and its members; it is in sync with uv.lock, so `uv run --frozen` needs no network.
+COPY --from=python-builder /opt/nes/python-venv /opt/nes/python-venv
+ENV UV_PROJECT_ENVIRONMENT=/opt/nes/python-venv

@@ -56,6 +56,7 @@
 #include <Traits/TraitSet.hpp>
 #include <Util/SchemaFactory.hpp>
 #include <Watermark/TimeFunction.hpp>
+#include <Watermark/WatermarkGapThrottle.hpp>
 #include <WindowTypes/Measures/TimeCharacteristic.hpp>
 #include <WindowTypes/Types/TimeBasedWindowType.hpp>
 #include <magic_enum/magic_enum.hpp>
@@ -89,7 +90,7 @@ getAggregationPhysicalFunctions(const WindowedAggregationLogicalOperator& logica
     const auto memoryLayoutType = memoryLayoutTypeTrait.value()->memoryLayout;
     const auto physicalInputSchema = createPhysicalOutputSchema(logicalOperator.getChild()->getTraitSet());
     auto tupleLayout = std::make_shared<DefaultPagedVectorTupleLayout>(physicalInputSchema);
-    auto bufferRef = LowerSchemaProvider::lowerSchema(configuration.pageSize.getValue(), physicalInputSchema, memoryLayoutType);
+    auto bufferRef = LowerSchemaProvider::lowerSchema(configuration.pageSize, physicalInputSchema, memoryLayoutType);
 
     for (const auto& descriptor : aggregationDescriptors)
     {
@@ -175,13 +176,14 @@ LoweringRuleResultSubgraph LowerToPhysicalWindowedAggregation::apply(LogicalOper
     for (auto& nodeFunctionKey : boundGroupingKeys)
     {
         auto loweredFunctionType = nodeFunctionKey.getDataType();
-        keyFunctions.emplace_back(QueryCompilation::FunctionProvider::lowerFunction(
-            nodeFunctionKey, *aggregation->getChild().getTraitSet().get<FieldMappingTrait>()));
+        keyFunctions.emplace_back(
+            QueryCompilation::FunctionProvider::lowerFunction(
+                nodeFunctionKey, *aggregation->getChild().getTraitSet().get<FieldMappingTrait>()));
         keySize += loweredFunctionType.getSizeInBytesWithNull();
     }
     const auto entrySize = sizeof(ChainedHashMapEntry) + keySize + valueSize;
-    const auto numberOfBuckets = conf.numberOfPartitions.getValue();
-    const auto pageSize = conf.pageSize.getValue();
+    const auto numberOfBuckets = conf.numberOfPartitions;
+    const auto pageSize = conf.pageSize;
 
     const auto fieldKeyNames
         = boundGroupingKeys | std::views::transform([](const auto& field) { return QualifiedIdentifier{field->getField().getLastName()}; });
@@ -229,7 +231,10 @@ LoweringRuleResultSubgraph LowerToPhysicalWindowedAggregation::apply(LogicalOper
     const AggregationProbePhysicalOperator probe{hashMapConfig, aggregationPhysicalFunctions, handlerId, windowMetaData};
 
     auto handler = std::make_shared<AggregationOperatorHandler>(
-        *inputOriginIds | std::ranges::to<std::vector>(), outputOriginId, std::move(sliceAndWindowStore));
+        *inputOriginIds | std::ranges::to<std::vector>(),
+        watermarkGapFor(conf.maxWatermarkGapInMs, {std::get<Windowing::BoundTimeCharacteristic>(aggregation->getCharacteristic())}),
+        outputOriginId,
+        std::move(sliceAndWindowStore));
     auto buildWrapper = std::make_shared<PhysicalOperatorWrapper>(
         build,
         physicalInputSchema,

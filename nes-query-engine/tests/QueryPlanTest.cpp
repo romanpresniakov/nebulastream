@@ -29,10 +29,10 @@
 #include <Runtime/AbstractBufferProvider.hpp>
 #include <Runtime/Execution/OperatorHandler.hpp>
 #include <Runtime/TupleBuffer.hpp>
+#include <Time/Timestamp.hpp>
 #include <Util/Logger/LogLevel.hpp>
 #include <Util/Logger/Logger.hpp>
 #include <Util/Logger/impl/NesLogger.hpp>
-#include <Util/UUID.hpp>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <BaseUnitTest.hpp>
@@ -41,7 +41,6 @@
 #include <Interfaces.hpp>
 #include <PipelineExecutionContext.hpp>
 #include <QueryEngineTestingInfrastructure.hpp>
-#include <QueryId.hpp>
 #include <RunningQueryPlan.hpp>
 #include <RunningSource.hpp>
 #include <Task.hpp>
@@ -52,11 +51,6 @@ namespace stdv = std::ranges::views;
 namespace NES::Testing
 {
 using namespace NES;
-
-static QueryId randomQueryId()
-{
-    return QueryId::createLocal(LocalQueryId(generateUUID()));
-}
 
 class QueryPlanTest : public BaseUnitTest
 {
@@ -266,8 +260,9 @@ std::unique_ptr<Terminations> Terminations::setup(const RangeOf<ExecutablePipeli
     for (auto* stage : stages)
     {
         EXPECT_CALL(emitter, emitPipelineStop(::testing::_, UniquePtrStageMatcher(stage), ::testing::_))
-            .WillOnce(::testing::Invoke([&terminations, stage](auto, auto termination, auto callback)
-                                        { terminations->add(stage, std::move(termination), std::move(callback)); }));
+            .WillOnce(
+                ::testing::Invoke([&terminations, stage](const auto&, auto termination, auto callback)
+                                  { terminations->add(stage, std::move(termination), std::move(callback)); }));
     }
 
     return terminations;
@@ -308,8 +303,9 @@ std::unique_ptr<Setups> Setups::setup(const RangeOf<ExecutablePipelineStage*> au
     for (auto* stage : stages)
     {
         EXPECT_CALL(emitter, emitPipelineStart(::testing::_, StageMatcher(stage), ::testing::_))
-            .WillOnce(::testing::Invoke([&setups, stage](auto, const auto& setup, auto callback)
-                                        { setups->add(stage, std::move(setup), std::move(callback)); }));
+            .WillOnce(
+                ::testing::Invoke([&setups, stage](const auto&, const auto& setup, auto callback)
+                                  { setups->add(stage, std::move(setup), std::move(callback)); }));
     }
 
     return setups;
@@ -401,6 +397,22 @@ void leak(std::unique_ptr<RunningQueryPlan> runningQueryPlan, std::shared_ptr<Te
     static_cast<void>(runningQueryPlan.release()); /// NOLINT(bugprone-unused-return-value) - intentional leak for test
 }
 
+/// A source that reaches EoS first emits a zero-record buffer with an infinite watermark to its successor.
+void expectEoSWatermarkBuffer(TestWorkEmitter& emitter)
+{
+    EXPECT_CALL(
+        emitter,
+        emitWork(
+            ::testing::_,
+            ::testing::_,
+            ::testing::Truly(
+                [](const TupleBuffer& buffer)
+                { return buffer.getNumberOfTuples() == 0 && buffer.getWatermark().getRawValue() == Timestamp::INFINITE_VALUE; }),
+            ::testing::_,
+            ::testing::_))
+        .WillOnce(::testing::Return(true));
+}
+
 TEST_F(QueryPlanTest, RunningQueryNodeSetup)
 {
     /// Setup Callbacks that trigger once all pipelines have been initilaized and once all pipelines have been destroyed
@@ -424,11 +436,20 @@ TEST_F(QueryPlanTest, RunningQueryNodeSetup)
     auto setups = Setups::setup(std::vector<ExecutablePipelineStage*>{stage1.get(), stage2.get()}, emitter);
 
     /// Build chain of two pipelines. Verify that on construction of a RunningQueryPlan node a setup task has been submitted
-    const auto testQid = randomQueryId();
-    auto sink = RunningQueryPlanNode::create(testQid, PipelineId(1), emitter, {}, std::move(stage2), [](auto) { }, expirationRef, setupRef);
+    const auto testQid = QueryId{1};
+    auto sink = RunningQueryPlanNode::create(
+        testQid, PipelineId(1), emitter, {}, std::move(stage2), nullptr, [](auto) { }, expirationRef, setupRef);
     EXPECT_THAT(*setups, testing::SizeIs(1));
     auto pipeline = RunningQueryPlanNode::create(
-        testQid, PipelineId(2), emitter, {std::move(sink)}, std::move(stage1), [](auto) { }, std::move(expirationRef), std::move(setupRef));
+        testQid,
+        PipelineId(2),
+        emitter,
+        {std::move(sink)},
+        std::move(stage1),
+        nullptr,
+        [](auto) { },
+        std::move(expirationRef),
+        std::move(setupRef));
     EXPECT_THAT(*setups, testing::SizeIs(2));
 
     /// Run all setup tasks.
@@ -462,7 +483,7 @@ TEST_F(QueryPlanTest, RunningQueryPlanDefaultDestructor)
     EXPECT_CALL(*listener, onDestruction()).Times(1);
     EXPECT_CALL(*listener, onRunning()).Times(0);
     {
-        auto runningQueryPlan = RunningQueryPlan::start(randomQueryId(), std::move(queryPlan), controller, emitter, listener);
+        auto runningQueryPlan = RunningQueryPlan::start(QueryId{1}, std::move(queryPlan), controller, emitter, listener);
     }
     EXPECT_TRUE(srcCtrl->waitUntilDestroyed());
     EXPECT_FALSE(srcCtrl->wasOpened());
@@ -489,7 +510,7 @@ TEST_F(QueryPlanTest, RunningQueryPlanDispose)
     EXPECT_CALL(*listener, onRunning()).Times(0);
 
     {
-        auto runningQueryPlan = dropRef(RunningQueryPlan::start(randomQueryId(), std::move(queryPlan), controller, emitter, listener));
+        auto runningQueryPlan = dropRef(RunningQueryPlan::start(QueryId{1}, std::move(queryPlan), controller, emitter, listener));
         RunningQueryPlan::dispose(std::move(runningQueryPlan));
     }
 
@@ -518,7 +539,7 @@ TEST_F(QueryPlanTest, RunningQueryPlanTestInitialPipelineSetup)
     EXPECT_CALL(*listener, onRunning()).Times(0);
 
     {
-        auto runningQueryPlan = RunningQueryPlan::start(randomQueryId(), std::move(queryPlan), controller, emitter, listener);
+        auto runningQueryPlan = RunningQueryPlan::start(QueryId{1}, std::move(queryPlan), controller, emitter, listener);
         EXPECT_TRUE(setups->waitForTasks(2));
         EXPECT_FALSE(srcCtrl->waitUntilOpened());
     }
@@ -563,7 +584,7 @@ TEST_F(QueryPlanTest, RunningQueryPlanTestSourceSetup)
 
     std::unique_ptr<StoppingQueryPlan> stopping;
     {
-        auto runningQueryPlan = dropRef(RunningQueryPlan::start(randomQueryId(), std::move(queryPlan), controller, emitter, listener));
+        auto runningQueryPlan = dropRef(RunningQueryPlan::start(QueryId{1}, std::move(queryPlan), controller, emitter, listener));
         EXPECT_FALSE(srcCtrl->wasOpened());
         EXPECT_FALSE(srcCtrl->wasClosed());
 
@@ -610,7 +631,7 @@ TEST_F(QueryPlanTest, RunningQueryPlanTestPartialConstruction)
 
     std::unique_ptr<StoppingQueryPlan> stopping;
     {
-        auto runningQueryPlan = dropRef(RunningQueryPlan::start(randomQueryId(), std::move(queryPlan), controller, emitter, listener));
+        auto runningQueryPlan = dropRef(RunningQueryPlan::start(QueryId{1}, std::move(queryPlan), controller, emitter, listener));
         EXPECT_FALSE(srcCtrl->waitUntilOpened());
 
         EXPECT_TRUE(setups->waitForTasks(3));
@@ -657,8 +678,10 @@ TEST_F(QueryPlanTest, RefCountTestSourceEoS)
     auto setups = Setups::setup(stdv::values(test.stages), emitter);
     auto terminations = Terminations::setup(stdv::values(test.stages), emitter);
 
+    expectEoSWatermarkBuffer(emitter);
+
     {
-        auto runningQueryPlan = dropRef(RunningQueryPlan::start(randomQueryId(), std::move(queryPlan), controller, emitter, listener));
+        auto runningQueryPlan = dropRef(RunningQueryPlan::start(QueryId{1}, std::move(queryPlan), controller, emitter, listener));
 
         EXPECT_TRUE(setups->handleAll());
         EXPECT_TRUE(test.sourceControls[source]->waitUntilOpened());
@@ -700,8 +723,10 @@ TEST_F(QueryPlanTest, RefCountTestMultipleSourceOneOfThemEoS)
     /// No pipeline is terminated, because p is kept alive by source1
     auto sourceStops = SourceStops::setup(std::vector{test.sourceIds.at(source)}, controller);
     auto setups = Setups::setup(stdv::values(test.stages), emitter);
+    expectEoSWatermarkBuffer(emitter);
+
     {
-        auto runningQueryPlan = dropRef(RunningQueryPlan::start(randomQueryId(), std::move(queryPlan), controller, emitter, listener));
+        auto runningQueryPlan = dropRef(RunningQueryPlan::start(QueryId{1}, std::move(queryPlan), controller, emitter, listener));
         EXPECT_TRUE(setups->handleAll());
         EXPECT_TRUE(test.sourceControls[source]->waitUntilOpened());
         EXPECT_TRUE(test.sourceControls[source1]->waitUntilOpened());
@@ -735,8 +760,10 @@ TEST_F(QueryPlanTest, DisposingQueryPlanWhileSourceIsAboutToBeTerminated)
 
     EXPECT_CALL(*listener, onRunning()).Times(1);
 
+    expectEoSWatermarkBuffer(emitter);
+
     {
-        auto runningQueryPlan = dropRef(RunningQueryPlan::start(randomQueryId(), std::move(queryPlan), controller, emitter, listener));
+        auto runningQueryPlan = dropRef(RunningQueryPlan::start(QueryId{1}, std::move(queryPlan), controller, emitter, listener));
         EXPECT_TRUE(setups->waitForTasks(2));
         EXPECT_TRUE(setups->handleAll());
         srcCtrl->injectEoS();
@@ -770,8 +797,10 @@ TEST_F(QueryPlanTest, DestroyingQueryPlanWhileSourceIsAboutToBeTerminated)
 
     EXPECT_CALL(*listener, onDestruction()).Times(1);
 
+    expectEoSWatermarkBuffer(emitter);
+
     {
-        auto runningQueryPlan = dropRef(RunningQueryPlan::start(randomQueryId(), std::move(queryPlan), controller, emitter, listener));
+        auto runningQueryPlan = dropRef(RunningQueryPlan::start(QueryId{1}, std::move(queryPlan), controller, emitter, listener));
         EXPECT_TRUE(setups->waitForTasks(2));
         EXPECT_TRUE(setups->handleAll());
         srcCtrl->injectEoS();

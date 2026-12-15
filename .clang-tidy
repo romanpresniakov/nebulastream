@@ -50,22 +50,28 @@ Checks: [
   "-fuchsia-overloaded-operator", # we can not overload the operator() anywhere
   "-fuchsia-statically-constructed-objects", # we allow statically constructed objects; constexpr is not always possible
   "-llvm-header-guard", # header guards are not needed as we use pragma once
+  "-portability-avoid-pragma-once", # every header uses pragma once, none uses include guards
   "-llvm-include-order", # conflicts with the order of includes forced by our formatter
   "-llvm-namespace-comment", # we do not require namespace comments
+  "-llvm-prefer-static-over-anonymous-namespace", # we use anonymous namespaces for internal linkage
   "-misc-non-private-member-variables-in-classes", # it is not possible to disable this for structs
   "-misc-no-recursion", # we allow recursion
   "-modernize-use-trailing-return-type", # purely cosmetic
   "-readability-named-parameter", # does not work with our error of unused variable
   "-cert-err60-cpp", # conflicts with using cpptrace::lazy_exception
+  "-portability-template-virtual-member-function", # we only build with clang
 
   # The following are aliases to other checks, thus we disable them
   "-bugprone-narrowing-conversions",
   "-cert-dcl37-c",
   "-cert-dcl51-cpp",
   "-cert-err09-cpp",
+  "-cert-err58-cpp",
   "-cert-err61-cpp",
   "-cert-msc30-c",
   "-cert-msc32-c",
+  "-cert-msc50-cpp",
+  "-cert-msc51-cpp",
   "-cert-oop11-cpp",
   "-cert-oop54-cpp",
   "-cppcoreguidelines-avoid-c-arrays",
@@ -111,15 +117,13 @@ WarningsAsErrors: '
   -bugprone-exception-escape,
   -bugprone-implicit-widening-of-multiplication-result,
   -bugprone-unchecked-optional-access,
-  -cert-err58-cpp,
-  -cert-msc50-cpp,
-  -cert-msc51-cpp,
   -concurrency-mt-unsafe,
   -cppcoreguidelines-avoid-const-or-ref-data-members,
   -cppcoreguidelines-avoid-non-const-global-variables,
   -cppcoreguidelines-macro-usage,
   -cppcoreguidelines-missing-std-forward,
   -cppcoreguidelines-narrowing-conversions,
+  -cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,
   -cppcoreguidelines-pro-bounds-constant-array-index,
   -cppcoreguidelines-pro-bounds-pointer-arithmetic,
   -cppcoreguidelines-pro-type-const-cast,
@@ -184,6 +188,7 @@ CheckOptions:
   readability-identifier-naming.TypeTemplateParameterIgnoredRegexp: expr-type
   cppcoreguidelines-avoid-do-while.IgnoreMacros: 'true'
   readability-function-cognitive-complexity.IgnoreMacros: 'true'
+  readability-simplify-boolean-expr.IgnoreMacros: 'true'
   # All allowed abbreviations are covered in the `frequently_used_abbreviations.md` document
   readability-identifier-length.IgnoredParameterNames: 'it|bm|tb|id|os|ss|lhs|rhs|ts|op|fn'
   readability-identifier-length.IgnoredVariableNames: 'it|bm|tb|id|os|ss|lhs|rhs|ts|op|fn'

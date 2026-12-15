@@ -27,18 +27,18 @@ on:
           CREATE LOGICAL SOURCE endless(val_1 UINT32 NOT NULL, ts UINT64 NOT NULL);
           CREATE PHYSICAL SOURCE FOR endless TYPE Generator SET(
               'localhost:8080' AS "SOURCE"."HOST",
-              'ALL' as "SOURCE".STOP_GENERATOR_WHEN_SEQUENCE_FINISHES,
+              'ALL' as GENERATOR_SOURCE.STOP_GENERATOR_WHEN_SEQUENCE_FINISHES,
               'CSV' as INPUT_FORMATTER."TYPE",
-              1 AS "SOURCE".SEED,
-              -1 AS "SOURCE".MAX_RUNTIME_MS,
-              'FIXED' AS "SOURCE".GENERATOR_RATE_TYPE,
-              'EMIT_RATE 1000' AS "SOURCE".GENERATOR_RATE_CONFIG,
-              'SEQUENCE UINT32 0 200000000 1, SEQUENCE UINT64 0 200000000 1' AS "SOURCE".GENERATOR_SCHEMA);
+              1 AS GENERATOR_SOURCE.SEED,
+              -1 AS GENERATOR_SOURCE.MAX_RUNTIME_MS,
+              'FIXED' AS GENERATOR_SOURCE.GENERATOR_RATE_TYPE,
+              'EMIT_RATE 1000' AS GENERATOR_SOURCE.GENERATOR_RATE_CONFIG,
+              'SEQUENCE UINT32 0 200000000 1, SEQUENCE UINT64 0 200000000 1' AS GENERATOR_SOURCE.GENERATOR_SCHEMA);
           SHOW QUERIES;
-          SELECT TS FROM ENDLESS INTO Void('localhost:8080' AS "SINK"."HOST");
-          SELECT * FROM ENDLESS INTO Void('localhost:8080' AS "SINK"."HOST");
-          SELECT val_1 + UINT32(1) AS val_plus_1 FROM ENDLESS INTO Void('localhost:8080' AS "SINK"."HOST");
-          SELECT AVG(val_1) AS agg_val_1 FROM ENDLESS WINDOW TUMBLING(ts, SIZE 1 SEC) INTO Void('localhost:8080' AS "SINK"."HOST");
+          SELECT TS FROM ENDLESS INTO Void('localhost:8080' AS "SINK"."HOST", 'NATIVE' AS OUTPUT_FORMATTER."TYPE");
+          SELECT * FROM ENDLESS INTO Void('localhost:8080' AS "SINK"."HOST", 'NATIVE' AS OUTPUT_FORMATTER."TYPE");
+          SELECT val_1 + UINT32(1) AS val_plus_1 FROM ENDLESS INTO Void('localhost:8080' AS "SINK"."HOST", 'NATIVE' AS OUTPUT_FORMATTER."TYPE");
+          SELECT AVG(val_1) AS agg_val_1 FROM ENDLESS WINDOW TUMBLING(ts, SIZE 1 SEC) INTO Void('localhost:8080' AS "SINK"."HOST", 'NATIVE' AS OUTPUT_FORMATTER."TYPE");
 
 jobs:
   execute-query:
@@ -46,12 +46,14 @@ jobs:
     timeout-minutes: 1440 # 24 hours
     container:
       image: nebulastream/nes-ci:${{ inputs.dev_image_tag }}-${{ matrix.stdlib }}-${{ matrix.sanitizer }}
+      credentials: ${{ secrets.DOCKER_PULL_SECRET != '' && fromJSON(format('{{"username":{0},"password":{1}}}', toJSON(secrets.DOCKER_USER_NAME), toJSON(secrets.DOCKER_PULL_SECRET))) || fromJSON('{}') }}
       volumes:
         - test-file-cache:/test-file-cache
       env:
         MOLD_JOBS: 1
         SCCACHE_BUCKET: ${{ secrets.SCCACHE_CACHE_BUCKET }}
         SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_CACHE_ENDPOINT }}
+        SCCACHE_WEBDAV_ENDPOINT: ${{ secrets.SCCACHE_CACHE_BUCKET == '' && 'https://ccache.lazer.lu' || '' }}
         SCCACHE_REGION: auto
         SCCACHE_S3_USE_SSL: "true"
         AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_CACHE_ACCESS_KEY }}
@@ -82,6 +84,11 @@ jobs:
         run: |
           set -o pipefail
           cmake -GNinja -B build -DExternalData_OBJECT_STORES=/test-file-cache -DNES_LOG_LEVEL=DEBUG
+          # Start the sccache daemon before ninja launches its first wave of compiles.
+          # Without a running daemon every compile in that wave spawns its own server.
+          # Each of those servers checks the remote cache before it can see that another one already owns the port.
+          # The slowest of them overruns the startup wait of the client and fails the build.
+          sccache --start-server
           cmake --build build -j -- -k 0
 
           build/nes-single-node-worker/nes-single-node-worker -- --data_address=localhost:9090 > worker.log 2>&1 &
@@ -103,10 +110,9 @@ jobs:
           #   *      → REPL errored (FAIL_FAST on bad statement, etc.) ⇒ fail
           EXIT_CODE=0
           timeout --foreground "${{inputs.runtime_seconds}}" \
-            build/nes-frontend/apps/nes-repl \
+            build/nes-frontend/repl/nes-repl \
               --on-exit WAIT_FOR_QUERY_TERMINATION \
               -e FAIL_FAST \
-              -s localhost:8080 \
             < query.sql || EXIT_CODE=$?
 
           case "${EXIT_CODE}" in

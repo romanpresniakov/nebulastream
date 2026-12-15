@@ -14,7 +14,7 @@ cmake_minimum_required(VERSION 3.24.0)
 include(CMakeDependentOption)
 
 set(CMAKE_VERBOSE_MAKEFILE OFF)
-set(LLVM_TOOLCHAIN_VERSION 19)
+set(LLVM_TOOLCHAIN_VERSION 22)
 
 # Enable native mtune/march for optimizations
 option(NES_BUILD_NATIVE "Override mtune/march to load native support (might improve performance significantly)" OFF)
@@ -107,7 +107,7 @@ endif ()
 set_nes_log_level_value()
 
 # Set Optimization Flags
-set(NES_WARNINGS "-Wall -Wconstant-conversion -Wbitwise-instead-of-logical -Wextra -pedantic -Wno-null-character -Wno-dollar-in-identifier-extension -Werror=extra -Werror=exceptions -Werror=all -Werror=integer-overflow -Werror=return-type -Werror=return-stack-address -Werror=delete-non-virtual-dtor -Werror=deprecated -Werror=writable-strings -Werror=array-bounds -Werror=ignored-qualifiers -Werror=sign-compare -Wno-deprecated-copy-with-dtor -Wno-unused-variable -Wno-unused-but-set-variable -Wno-deprecated-declarations -Wno-invalid-offsetof -Wno-nullability-extension")
+set(NES_WARNINGS "-Wall -Wconstant-conversion -Wbitwise-instead-of-logical -Wextra -pedantic -Wno-null-character -Wno-dollar-in-identifier-extension -Werror=extra -Werror=exceptions -Werror=all -Werror=integer-overflow -Werror=return-type -Werror=return-stack-address -Werror=delete-non-virtual-dtor -Werror=deprecated -Werror=writable-strings -Werror=array-bounds -Werror=ignored-qualifiers -Werror=sign-compare -Wno-deprecated-copy-with-dtor -Wno-unused-variable -Wno-unused-but-set-variable -Wno-deprecated-declarations -Wno-invalid-offsetof -Wno-nullability-extension -Wno-c2y-extensions")
 set(CMAKE_CXX_FLAGS "${NES_WARNINGS} -fno-omit-frame-pointer ${NES_SPECIFIC_FLAGS}")
 
 # setup rpath for linker
@@ -126,6 +126,7 @@ include(cmake/UseCompilerCache.cmake)
 include(cmake/UseMold.cmake)
 include(cmake/EnableRust.cmake)
 include(cmake/CheckTestUtilities.cmake)
+include(cmake/NautilusInlining.cmake)
 
 # Native/Generic march support
 if (NES_BUILD_NATIVE)
@@ -166,7 +167,7 @@ message(STATUS "CMAKE_CXX_FLAGS_BENCHMARK: ${CMAKE_CXX_FLAGS_BENCHMARK}")
 # Find Protobuf installation
 # Looks for protobuf-config.cmake file installed by Protobuf's cmake installation.
 set(protobuf_MODULE_COMPATIBLE TRUE)
-find_package(Protobuf REQUIRED)
+find_package(Protobuf CONFIG REQUIRED)
 message(STATUS "Using protobuf ${protobuf_VERSION}")
 
 set(_PROTOBUF_LIBPROTOBUF protobuf::libprotobuf)
@@ -236,7 +237,8 @@ if (NES_ENABLES_TESTS)
     endif ()
     if (CODE_COVERAGE)
         include(cmake/CodeCoverage.cmake)
-        add_code_coverage_all_targets(EXCLUDE ${CMAKE_BINARY_DIR}/* tests/*)
+        # nes-conn-test is test infrastructure like tests/, and its harness runs only in the Docker battery.
+        add_code_coverage_all_targets(EXCLUDE ${CMAKE_BINARY_DIR}/* tests/* nes-conn-test/*)
         message(STATUS "Tests are enabled with code coverage")
     endif ()
 else ()
@@ -275,16 +277,19 @@ project_enable_tidy()
 if (CODE_COVERAGE)
     set(NES_COVERAGE_DIRECTORIES ${NES_DIRECTORIES})
     list(REMOVE_ITEM NES_COVERAGE_DIRECTORIES "nes-systests")
+    # 'nes-conn-test' holds no gtest binaries and no eponymous target
+    list(REMOVE_ITEM NES_COVERAGE_DIRECTORIES "nes-conn-test")
     list(REMOVE_ITEM NES_COVERAGE_DIRECTORIES "nes-frontend")
     list(REMOVE_ITEM NES_COVERAGE_DIRECTORIES "nes-single-node-worker")
     # 'nes-optional-plugins' is not a target on its own, the plugins are part of other targets
     list(REMOVE_ITEM NES_COVERAGE_DIRECTORIES "nes-plugins")
     list(REMOVE_ITEM NES_COVERAGE_DIRECTORIES "nes-network")
+    # 'nes-coordinator' is not a target on its own, it holds Rust crates
+    list(REMOVE_ITEM NES_COVERAGE_DIRECTORIES "nes-coordinator")
     foreach (NES_DIR ${NES_COVERAGE_DIRECTORIES})
         target_code_coverage(${NES_DIR} PUBLIC AUTO ALL)
     endforeach ()
     target_code_coverage(nes-single-node-worker-lib PUBLIC AUTO ALL)
-    target_code_coverage(nes-frontend-lib PUBLIC AUTO ALL)
 endif ()
 
 # Registers the `package-docker-images-all` target (and per-binary sub-targets) that

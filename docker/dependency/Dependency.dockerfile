@@ -12,7 +12,7 @@ FROM alpine:latest AS llvm-download
 ARG ARCH
 ARG SANITIZER="none"
 ARG STDLIB=libcxx
-ARG LLVM_VERSION=21-with-fix-173075
+ARG LLVM_VERSION=22-clang22-v2
 RUN apk update && apk add zstd
 ADD https://github.com/nebulastream/clang-binaries/releases/download/vmlir-${LLVM_VERSION}/nes-llvm-${LLVM_VERSION}-${ARCH}-${SANITIZER}-${STDLIB}.tar.zstd llvm.tar.zstd
 
@@ -24,6 +24,10 @@ ARG ARCH
 ARG SANITIZER="none"
 # Public URL for read-only S3-compatible cache (no credentials needed)
 ARG VCPKG_CACHE_PUBLIC_URL=""
+# Set to true to skip the debug builds of all dependencies, which makes the image and Debug binaries much smaller.
+# Debug builds of NebulaStream then link the release builds of the dependencies.
+# This is appended to a triplet file, so that these builds get their own entries in the vcpkg binary cache.
+ARG RELEASE_ONLY_DEPENDENCIES="false"
 
 # Install AWS CLI (only needed for authenticated S3 access)
 RUN ARCH=$(uname -m) && \
@@ -61,7 +65,7 @@ RUN --mount=type=secret,id=VCPKG_CACHE_ACCESS_KEY \
     --mount=type=secret,id=VCPKG_CACHE_BUCKET \
     --mount=type=secret,id=VCPKG_CACHE_REGION \
     bash -c ' \
-    set -e; \
+    set -eo pipefail; \
     if [ -f /run/secrets/VCPKG_CACHE_ACCESS_KEY ] && [ -s /run/secrets/VCPKG_CACHE_ACCESS_KEY ] && [ -f /run/secrets/VCPKG_CACHE_BUCKET ] && [ -s /run/secrets/VCPKG_CACHE_BUCKET ]; then \
         echo "S3 credentials found. Using authenticated readwrite cache..."; \
         export AWS_ACCESS_KEY_ID=$(cat /run/secrets/VCPKG_CACHE_ACCESS_KEY); \
@@ -83,14 +87,23 @@ RUN --mount=type=secret,id=VCPKG_CACHE_ACCESS_KEY \
     if [ "$STDLIB" = "libcxx" ]; then VCPKG_STDLIB="libcxx"; else VCPKG_STDLIB="local"; fi; \
     \
     cd /vcpkg_input; \
+    if [ "$RELEASE_ONLY_DEPENDENCIES" = "true" ]; then \
+        echo "set(VCPKG_BUILD_TYPE release)" >> "custom-triplets/bits/arch/${ARCH}.cmake"; \
+    fi; \
     git clone https://github.com/microsoft/vcpkg.git vcpkg_repository; \
     git -C vcpkg_repository checkout "$(grep -o "\"builtin-baseline\": \"[0-9a-f]*\"" vcpkg.json | cut -d\" -f4)"; \
     ./vcpkg_repository/bootstrap-vcpkg.sh --disableMetrics; \
     ./vcpkg_repository/vcpkg install \
+        --keep-going \
         --overlay-triplets=custom-triplets \
         --overlay-ports=vcpkg-registry/ports \
         --triplet="${ARCH}-linux-${SANITIZER}-${VCPKG_STDLIB}" \
-        --host-triplet="${ARCH}-linux-none-${VCPKG_STDLIB}"'
+        --host-triplet="${ARCH}-linux-none-${VCPKG_STDLIB}" \
+        2>&1 | tee /tmp/vcpkg-install.log || { \
+            build_status=$?; \
+            bash ./print-build-failure-logs.sh /tmp/vcpkg-install.log ./vcpkg_repository/buildtrees || true; \
+            exit "$build_status"; \
+        }'
 
 RUN bash -c ' \
     set -e; \

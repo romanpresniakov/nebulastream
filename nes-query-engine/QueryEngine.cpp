@@ -40,6 +40,7 @@
 #include <Util/AtomicState.hpp>
 #include <fmt/format.h>
 #include <folly/MPMCQueue.h>
+#include <BackpressureManager.hpp>
 #include <DelayedTaskSubmitter.hpp>
 #include <EngineLogger.hpp>
 #include <ErrorHandling.hpp>
@@ -102,28 +103,6 @@ auto injectQueryFailure(std::weak_ptr<RunningQueryPlanNode> node, TaskCallback::
     };
 }
 
-auto injectReferenceCountReducer(
-    ENGINE_IF_LOG_DEBUG(QueryId qid, ) std::weak_ptr<RunningQueryPlanNode> node, TaskCallback::onComplete innerFunction)
-{
-    return [ENGINE_IF_LOG_DEBUG(qid, ) innerFunction = std::move(innerFunction), node = std::weak_ptr(std::move(node))]() mutable
-    {
-        if (innerFunction)
-        {
-            innerFunction();
-        }
-        if (auto existingNode = node.lock())
-        {
-            auto updatedCount = existingNode->pendingTasks.fetch_sub(1) - 1;
-            ENGINE_LOG_DEBUG("Decreasing number of pending tasks on pipeline {}-{} to {}", qid, existingNode->id, updatedCount);
-            INVARIANT(updatedCount >= 0, "ThreadPool returned a negative number of pending tasks.");
-        }
-        else
-        {
-            ENGINE_LOG_WARNING("Node Expired and pendingTasks could not be reduced");
-        }
-    };
-}
-
 }
 
 /// The Query has not been started yet. But a slot in the QueryCatalog has been reserved.
@@ -159,7 +138,7 @@ struct Stopping
 
 struct Terminated
 {
-    enum TerminationReason : uint8_t
+    enum class TerminationReason : uint8_t
     {
         Failed,
         Stopped
@@ -184,6 +163,14 @@ public:
         WorkEmitter& emitter);
     void stopQuery(QueryId queryId);
 
+    /// Reserves the slot of a query. A stop that is executed before the start of the query then finds the query.
+    void reserve(QueryId queryId)
+    {
+        const std::scoped_lock lock(mutex);
+        const bool inserted = queryStates.emplace(queryId, std::make_shared<StateRef>(Reserved{})).second;
+        INVARIANT(inserted, "Query {} was started twice", queryId);
+    }
+
     void clear()
     {
         const std::scoped_lock lock(mutex);
@@ -203,6 +190,8 @@ using Queue = folly::MPMCQueue<Task>;
 struct DefaultPEC final : PipelineExecutionContext
 {
     std::unordered_map<OperatorHandlerId, std::shared_ptr<OperatorHandler>>* operatorHandlers = nullptr;
+    /// The manager of the query of the pipeline. Null only for a pipeline that was created without a manager, e.g., in a test.
+    const BackpressureManager* backpressure;
     std::function<bool(const TupleBuffer& tb, ContinuationPolicy)> handler;
     std::function<void(const TupleBuffer& tb, std::chrono::milliseconds duration)> repeatHandler;
     std::shared_ptr<AbstractBufferProvider> bm;
@@ -219,9 +208,11 @@ struct DefaultPEC final : PipelineExecutionContext
         WorkerThreadId threadId,
         PipelineId pipelineId,
         std::shared_ptr<AbstractBufferProvider> bm,
+        const BackpressureManager* backpressure,
         std::function<bool(const TupleBuffer& tb, ContinuationPolicy)> handler,
         std::function<void(const TupleBuffer& tb, std::chrono::milliseconds)> repeatHandler)
-        : handler(std::move(handler))
+        : backpressure(backpressure)
+        , handler(std::move(handler))
         , repeatHandler(std::move(repeatHandler))
         , bm(std::move(bm))
         , numberOfThreads(numberOfThreads)
@@ -276,6 +267,20 @@ struct DefaultPEC final : PipelineExecutionContext
         return pipelineId;
     }
 
+    [[nodiscard]] ExternalBackpressureVoter newExternalBackpressureVoter() override
+    {
+        PRECONDITION(!wasRepeated, "A task should terminate after repeating");
+        PRECONDITION(backpressure != nullptr, "The pipeline execution context has no backpressure manager");
+        return backpressure->newExternalVoter();
+    }
+
+    [[nodiscard]] InternalBackpressureVoter newInternalBackpressureVoter(const OriginId outputOrigin) override
+    {
+        PRECONDITION(!wasRepeated, "A task should terminate after repeating");
+        PRECONDITION(backpressure != nullptr, "The pipeline execution context has no backpressure manager");
+        return backpressure->newInternalVoter(outputOrigin);
+    }
+
     std::unordered_map<OperatorHandlerId, std::shared_ptr<OperatorHandler>>& getOperatorHandlers() override
     {
         PRECONDITION(operatorHandlers, "OperatorHandlers were not set");
@@ -301,7 +306,7 @@ public:
     void addThread(const Host& host);
 
     bool emitWork(
-        QueryId qid,
+        [[maybe_unused]] const QueryId& qid,
         const std::shared_ptr<RunningQueryPlanNode>& node,
         TupleBuffer buffer,
         TaskCallback callback,
@@ -309,15 +314,9 @@ public:
     {
         [[maybe_unused]] auto updatedCount = node->pendingTasks.fetch_add(1) + 1;
         ENGINE_LOG_DEBUG("Increasing number of pending tasks on pipeline {}-{} to {}", qid, node->id, updatedCount);
-        auto [complete, failure, success] = std::move(callback).take();
-        /// Create a new callback that wraps the reference count reducer
-        auto wrappedCallback = TaskCallback{
-            TaskCallback::OnComplete(injectReferenceCountReducer(ENGINE_IF_LOG_DEBUG(qid, ) node, std::move(complete.callback))),
-            std::move(success),
-            TaskCallback::OnFailure(injectQueryFailure(node, std::move(failure.callback))),
-        };
-
-        auto task = WorkTask(qid, node->id, node, std::move(buffer), std::move(wrappedCallback));
+        /// The task stops counting when it completes and fails the pipeline if it fails, see WorkTask::complete and WorkTask::fail
+        auto task = WorkTask(node->queryId, node->id, node, std::move(buffer), std::move(callback));
+        task.countedInPipeline = true;
         if (WorkerThread::id == INVALID<WorkerThreadId>)
         {
             /// Non-WorkerThread
@@ -478,7 +477,6 @@ thread_local WorkerThreadId ThreadPool::WorkerThread::id = INVALID<WorkerThreadI
 
 bool ThreadPool::WorkerThread::operator()(WorkTask& task) const
 {
-    LogContext logContext("Task", fmt::format("{}-{}", task.queryId, task.pipelineId));
     if (terminating)
     {
         ENGINE_LOG_WARNING("Skipped Task for {}-{} during termination", task.queryId, task.pipelineId);
@@ -488,24 +486,26 @@ bool ThreadPool::WorkerThread::operator()(WorkTask& task) const
     const auto taskId = TaskId(pool.taskIdCounter++);
     if (auto pipeline = task.pipeline.lock())
     {
-        ENGINE_LOG_DEBUG("Handle Task for {}-{}. Tuples: {}", task.queryId, pipeline->id, task.buf.getNumberOfTuples());
+        LogContext logContext("Task", fmt::format("{}-{}", pipeline->queryId, pipeline->id));
+        ENGINE_LOG_DEBUG("Handle Task for {}-{}. Tuples: {}", pipeline->queryId, pipeline->id, task.buf.getNumberOfTuples());
         std::optional<std::pair<TupleBuffer, std::chrono::milliseconds>> requiresTaskRepetition;
         DefaultPEC pec(
             pool.numberOfThreads(),
             WorkerThread::id,
             pipeline->id,
             pool.bufferProvider,
+            pipeline->backpressure.get(),
             [&](const TupleBuffer& tupleBuffer, PipelineExecutionContext::ContinuationPolicy continuationPolicy)
             {
                 ENGINE_LOG_DEBUG(
-                    "Task emitted tuple buffer {}-{}. Tuples: {}", task.queryId, task.pipelineId, tupleBuffer.getNumberOfTuples());
+                    "Task emitted tuple buffer {}-{}. Tuples: {}", pipeline->queryId, task.pipelineId, tupleBuffer.getNumberOfTuples());
                 return std::ranges::all_of(
                     pipeline->successors,
                     [&](const auto& successor)
                     {
                         pool.statistic->onEvent(
-                            TaskEmit{id, task.queryId, pipeline->id, successor->id, taskId, tupleBuffer.getNumberOfTuples()});
-                        return pool.emitWork(task.queryId, successor, tupleBuffer, TaskCallback{}, continuationPolicy);
+                            TaskEmit{id, pipeline->queryId, pipeline->id, successor->id, taskId, tupleBuffer.getNumberOfTuples()});
+                        return pool.emitWork(pipeline->queryId, successor, tupleBuffer, TaskCallback{}, continuationPolicy);
                     });
             },
             [&](const TupleBuffer& tupleBuffer, std::chrono::milliseconds duration)
@@ -515,14 +515,18 @@ bool ThreadPool::WorkerThread::operator()(WorkTask& task) const
             }
 
         );
-        pool.statistic->onEvent(TaskExecutionStart{WorkerThread::id, task.queryId, pipeline->id, taskId, task.buf.getNumberOfTuples()});
+        pool.statistic->onEvent(
+            TaskExecutionStart{WorkerThread::id, pipeline->queryId, pipeline->id, taskId, task.buf.getNumberOfTuples()});
         pipeline->stage->execute(task.buf, pec);
 
         if (requiresTaskRepetition)
         {
             auto [repeatedBuffer, duration] = std::move(requiresTaskRepetition).value();
             const auto numberOfTuples = repeatedBuffer.getNumberOfTuples();
-            Task repeatedTask = WorkTask(task.queryId, pipeline->id, pipeline, std::move(repeatedBuffer), std::move(task.callback));
+            auto repeated = WorkTask(pipeline->queryId, pipeline->id, pipeline, std::move(repeatedBuffer), std::move(task.callback));
+            /// The repeated task completes in place of this one
+            repeated.countedInPipeline = std::exchange(task.countedInPipeline, false);
+            Task repeatedTask = std::move(repeated);
             if (duration.count() > 0)
             {
                 pool.delayedTaskSubmitter.submitTaskIn(std::move(repeatedTask), duration);
@@ -531,10 +535,10 @@ bool ThreadPool::WorkerThread::operator()(WorkTask& task) const
             {
                 pool.addInternalTask(std::move(repeatedTask));
             }
-            pool.statistic->onEvent(TaskEmit{id, task.queryId, pipeline->id, pipeline->id, taskId, numberOfTuples});
+            pool.statistic->onEvent(TaskEmit{id, pipeline->queryId, pipeline->id, pipeline->id, taskId, numberOfTuples});
         }
 
-        pool.statistic->onEvent(TaskExecutionComplete{WorkerThread::id, task.queryId, pipeline->id, taskId});
+        pool.statistic->onEvent(TaskExecutionComplete{WorkerThread::id, pipeline->queryId, pipeline->id, taskId});
         return true;
     }
 
@@ -561,6 +565,7 @@ bool ThreadPool::WorkerThread::operator()(StartPipelineTask& startPipeline) cons
             WorkerThread::id,
             pipeline->id,
             pool.bufferProvider,
+            pipeline->backpressure.get(),
             [](const TupleBuffer&, PipelineExecutionContext::ContinuationPolicy)
             {
                 /// Catch Emits, that are currently not supported during pipeline stage initialization.
@@ -640,6 +645,7 @@ bool ThreadPool::WorkerThread::operator()(StopPipelineTask& stopPipelineTask) co
         WorkerThread::id,
         stopPipelineTask.pipeline->id,
         pool.bufferProvider,
+        stopPipelineTask.pipeline->backpressure.get(),
         [&](const TupleBuffer& tupleBuffer, PipelineExecutionContext::ContinuationPolicy policy)
         {
             if (terminating)
@@ -798,10 +804,10 @@ QueryEngine::QueryEngine(
     , statusListener(std::move(listener))
     , statisticListener(std::move(statListener))
     , queryCatalog(std::make_shared<QueryCatalog>())
-    , threadPool(std::make_unique<ThreadPool>(statusListener, statisticListener, bufferManager, config.admissionQueueSize.getValue()))
+    , threadPool(std::make_unique<ThreadPool>(statusListener, statisticListener, bufferManager, config.admissionQueueSize))
     , host(host)
 {
-    for (size_t i = 0; i < config.numberOfWorkerThreads.getValue(); ++i)
+    for (size_t i = 0; i < config.numberOfWorkerThreads; ++i)
     {
         threadPool->addThread(host);
     }
@@ -817,6 +823,9 @@ void QueryEngine::stop(QueryId queryId)
 /// NOLINTNEXTLINE Intentionally non-const
 void QueryEngine::start(std::unique_ptr<ExecutableQueryPlan> executableQueryPlan)
 {
+    /// Worker threads do not execute the tasks in the order of the admission queue, so a later StopQueryTask can be executed before
+    /// the StartQueryTask. The slot is reserved here, on the thread of the caller, so that such a stop is not lost.
+    queryCatalog->reserve(executableQueryPlan->queryId);
     threadPool->taskQueue.addAdmissionTaskBlocking(
         {}, StartQueryTask{executableQueryPlan->queryId, std::move(executableQueryPlan), queryCatalog, TaskCallback{}});
 }
@@ -851,14 +860,17 @@ void QueryCatalog::start(
             const auto timestamp = std::chrono::system_clock::now();
             if (const auto locked = state.lock())
             {
-                locked->transition(
+                const auto didTransition = locked->transition(
                     [](Reserved&&)
                     {
                         INVARIANT(false, "Bug: Jumping from reserved to running state should be impossible.");
-                        return Terminated{Terminated::Failed};
+                        return Terminated{Terminated::TerminationReason::Failed};
                     },
                     [](Starting&& starting) { return Running{std::move(starting.plan)}; });
-                listener->logQueryStatusChange(queryId, QueryStatus::Running, timestamp);
+                if (didTransition)
+                {
+                    listener->logQueryStatusChange(queryId, QueryStatus::Running, timestamp);
+                }
             }
         }
 
@@ -876,24 +888,24 @@ void QueryCatalog::start(
                     [](Reserved&&)
                     {
                         ENGINE_LOG_DEBUG("Query was stopped before all pipeline starts were submitted");
-                        return Terminated{Terminated::Failed};
+                        return Terminated{Terminated::TerminationReason::Failed};
                     },
                     [&toDispose](Starting&& starting)
                     {
                         toDispose = std::move(starting.plan);
-                        return Terminated{Terminated::Failed};
+                        return Terminated{Terminated::TerminationReason::Failed};
                     },
                     [&toDispose](Running&& running)
                     {
                         toDispose = std::move(running.plan);
-                        return Terminated{Terminated::Failed};
+                        return Terminated{Terminated::TerminationReason::Failed};
                     },
                     [&toDispose](Stopping&& stopping)
                     {
                         toDispose = std::move(stopping.plan);
-                        return Terminated{Terminated::Failed};
+                        return Terminated{Terminated::TerminationReason::Failed};
                     },
-                    [](Terminated&&) { return Terminated{Terminated::Failed}; });
+                    [](Terminated&&) { return Terminated{Terminated::TerminationReason::Failed}; });
 
                 /// Dispose after the transition (lock released) to avoid deadlock
                 if (toDispose)
@@ -923,17 +935,17 @@ void QueryCatalog::start(
                     [&toDispose](Starting&& starting)
                     {
                         toDispose = std::move(starting.plan);
-                        return Terminated{Terminated::Stopped};
+                        return Terminated{Terminated::TerminationReason::Stopped};
                     },
                     [&toDispose](Running&& running)
                     {
                         toDispose = std::move(running.plan);
-                        return Terminated{Terminated::Stopped};
+                        return Terminated{Terminated::TerminationReason::Stopped};
                     },
                     [&toDispose](Stopping&& stopping)
                     {
                         toDispose = std::move(stopping.plan);
-                        return Terminated{Terminated::Stopped};
+                        return Terminated{Terminated::TerminationReason::Stopped};
                     });
 
                 /// Dispose after the transition (lock released) to avoid deadlock
@@ -956,10 +968,23 @@ void QueryCatalog::start(
         WeakStateRef state;
     };
 
-    auto queryListener = std::make_shared<RealQueryLifeTimeListener>(queryId, listener, statistic);
     const auto startTimestamp = std::chrono::system_clock::now();
-    auto state = std::make_shared<StateRef>(Reserved{});
-    this->queryStates.emplace(queryId, state);
+    /// The engine's destructor clears the catalog before it stops the worker threads, so a queued start can find no slot.
+    const auto found = this->queryStates.find(queryId);
+    if (found == this->queryStates.end())
+    {
+        ENGINE_LOG_INFO("Query {} is not started, because the query engine is shutting down", queryId);
+        return;
+    }
+    const auto state = found->second;
+    if (state->is<Terminated>())
+    {
+        ENGINE_LOG_INFO("Query {} was stopped before its start was executed and is not started", queryId);
+        listener->logQueryStatusChange(queryId, QueryStatus::Stopped, startTimestamp);
+        statistic->onEvent(QueryStop(ThreadPool::WorkerThread::id, queryId));
+        return;
+    }
+    auto queryListener = std::make_shared<RealQueryLifeTimeListener>(queryId, listener, statistic);
     queryListener->state = state;
 
     auto [runningQueryPlan, callback] = RunningQueryPlan::start(queryId, std::move(plan), controller, emitter, queryListener);
@@ -988,8 +1013,10 @@ void QueryCatalog::stopQuery(QueryId id)
         if (auto it = queryStates.find(id); it != queryStates.end())
         {
             auto& state = *it->second;
-            absl::AnyInvocable<void()> cleanup;
+            absl::AnyInvocable<void()> cleanup = [] { };
             bool didTransition = state.transition(
+                /// The start of the query was not executed yet. It finds the query terminated and does not start it.
+                [](Reserved&&) { return Terminated{Terminated::TerminationReason::Stopped}; },
                 [&cleanup](Starting&& starting) /// NOLINT(cppcoreguidelines-rvalue-reference-param-not-moved)
                 {
                     auto [stoppingQueryPlan, cb] = RunningQueryPlan::stop(std::move(starting.plan));

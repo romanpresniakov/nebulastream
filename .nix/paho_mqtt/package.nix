@@ -1,6 +1,6 @@
 {
   lib,
-  llvmPackages_19,
+  llvmPackages,
   cmake,
   ninja,
   pkg-config,
@@ -10,7 +10,7 @@
 }:
 
 let
-  llvm = llvmPackages_19;
+  llvm = llvmPackages;
   clangStdenv = llvm.stdenv;
   libcxxStdenv = llvm.libcxxStdenv;
 
@@ -45,6 +45,7 @@ let
         patches = [
           ./patches/libuuid-static.patch
           ./patches/libcxx-unsigned-char.patch
+          ./patches/qos-publish-socket-error-double-free.patch
         ];
 
         nativeBuildInputs = [ cmake ninja pkg-config ];

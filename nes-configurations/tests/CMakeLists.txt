@@ -13,11 +13,8 @@
 # Google Testing Framework ----------------------------------------------------
 include(ExternalProject)
 ### Config Tests ###
-add_nes_unit_test(
-    configuration-help-message-tests
-    "UnitTests/Configurations/ConfigurationHelpMessageTests.cpp"
-    "UnitTests/Configurations/ExplicitlySetTrackingTests.cpp"
-    "UnitTests/Configurations/SequenceOptionTests.cpp"
-    "UnitTests/Configurations/SinkConfigTest.cpp"
-    "UnitTests/Validation/EndpointValidationTest.cpp")
+add_nes_unit_test(configuration-validation-tests "UnitTests/Validation/EndpointValidationTest.cpp")
+target_link_libraries(configuration-validation-tests nes-configurations)
 set_tests_properties(${Tests} PROPERTIES TIMEOUT 35)
+
+add_subdirectory(UnitTests/Configurations)

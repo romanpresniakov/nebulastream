@@ -24,7 +24,7 @@ if (SANITIZER_OPTION STREQUAL "address")
     list(APPEND CARGOFLAGS_LIST "-Zbuild-std")
     list(APPEND CXXFLAGS_LIST "-fsanitize=address")
 elseif (SANITIZER_OPTION STREQUAL "undefined")
-    list(APPEND CARGOFLAGS_LIST "-Zbuild-std")
+    list(APPEND RUSTFLAGS_LIST "-Clink-args=-fsanitize=undefined")
     list(APPEND CXXFLAGS_LIST "-fsanitize=undefined")
 elseif (SANITIZER_OPTION STREQUAL "thread")
     list(APPEND RUSTFLAGS_LIST "-Zsanitizer=thread")
@@ -158,6 +158,22 @@ if (NOT "${ADDITIONAL_RUSTFLAGS}" STREQUAL "")
     # RUSTFLAGS. Keep doctest crates ABI-compatible with sanitized dependencies.
     list(APPEND ENV_VARS_LIST RUSTDOCFLAGS=${ADDITIONAL_RUSTFLAGS})
 endif ()
+
+# RUSTC_WRAPPER: compile the Rust crates through sccache.
+# SCCACHE_BASEDIRS: remove the source and build directories from the Rust cache keys.
+if (USE_BUILD_CACHE AND SCCACHE_EXECUTABLE)
+    message(STATUS "Using sccache for Rust: ${SCCACHE_EXECUTABLE}")
+    list(APPEND ENV_VARS_LIST "RUSTC_WRAPPER=${SCCACHE_EXECUTABLE}")
+    set(_nes_sccache_basedirs "${PROJECT_SOURCE_DIR}")
+    cmake_path(IS_PREFIX PROJECT_SOURCE_DIR "${CMAKE_BINARY_DIR}" NORMALIZE _nes_build_dir_in_source)
+    if (NOT _nes_build_dir_in_source)
+        string(APPEND _nes_sccache_basedirs ":${CMAKE_BINARY_DIR}")
+    endif ()
+    list(APPEND ENV_VARS_LIST "SCCACHE_BASEDIRS=${_nes_sccache_basedirs}")
+endif ()
+
+# The controller crate generates its gRPC code from the proto files at build time.
+list(APPEND ENV_VARS_LIST "PROTOC=$<TARGET_FILE:protobuf::protoc>")
 
 set(NES_RUST_CARGO_FLAGS "${ADDITIONAL_CARGOFLAGS}" CACHE INTERNAL "Cargo flags for Rust crate builds")
 set(NES_RUST_ENV_VARS "${ENV_VARS_LIST}" CACHE INTERNAL "Environment variables for Rust crate builds")

@@ -52,7 +52,7 @@ Queries are always deployed based on the most recent topology state.
 ```sql
 -- 1. Register a worker node
 CREATE WORKER 'sink-node:8080' SET ('sink-node:9090' AS DATA);
--- Returns: [{"worker":"sink-node:8080"}]
+-- Returns: {"command": "CREATE WORKER", "columns": [...], "rows": [{"host_addr": "sink-node:8080", "data_addr": "sink-node:9090", ...}]}
 
 -- 2. Create logical source
 CREATE LOGICAL SOURCE endless(ts UINT64);
@@ -61,21 +61,21 @@ CREATE LOGICAL SOURCE endless(ts UINT64);
 CREATE PHYSICAL SOURCE FOR endless
 TYPE Generator
 SET(
-    'ALL' as "SOURCE".STOP_GENERATOR_WHEN_SEQUENCE_FINISHES,
+    'ALL' as GENERATOR_SOURCE.STOP_GENERATOR_WHEN_SEQUENCE_FINISHES,
     'CSV' as INPUT_FORMATTER."TYPE",
-    'emit_rate 10' AS "SOURCE".GENERATOR_RATE_CONFIG,
-    10000000 AS "SOURCE".MAX_RUNTIME_MS,
+    'emit_rate 10' AS GENERATOR_SOURCE.GENERATOR_RATE_CONFIG,
+    10000000 AS GENERATOR_SOURCE.MAX_RUNTIME_MS,
     'sink-node:8080' AS "SOURCE"."HOST",  -- Specify target host (gRPC address)
-    1 AS "SOURCE".SEED,
-    'SEQUENCE UINT64 0 10000000 1' AS "SOURCE".GENERATOR_SCHEMA
+    1 AS GENERATOR_SOURCE.SEED,
+    'SEQUENCE UINT64 0 10000000 1' AS GENERATOR_SOURCE.GENERATOR_SCHEMA
 );
 
 -- 4. Create sink with host specification
 CREATE SINK someSink(TS UINT64)
 TYPE File
 SET(
-    'out.csv' as "SINK".FILE_PATH,
-    'CSV' as "SINK".OUTPUT_FORMAT,
+    'out.csv' as FILE_SINK.FILE_PATH,
+    'CSV' as OUTPUT_FORMATTER."TYPE",
     'sink-node:8080' AS "SINK"."HOST"  -- Specify target host (gRPC address)
 );
 
@@ -83,7 +83,7 @@ SET(
 SELECT TS FROM ENDLESS INTO SOMESINK;
 ```
 
-Query status shows one global query status as well as potentially multiple local query statuses (one per worker).
+`SHOW QUERIES` returns one row per query with the state of the whole query.
 
 #### Complex Multi-Node Example (8-Node Topology)
 
@@ -116,20 +116,29 @@ INTO Print('sink-node:8080' AS "SINK"."HOST", ...);
 
 -- Verify query distribution
 SHOW QUERIES;
--- Returns: 8 total queries (2 global + 6 local instances across nodes)
+-- Returns: two rows, one per query
 
 -- Drop specific query
-DROP QUERY WHERE ID='<query-id>';
+DROP QUERY WHERE ID = 1;
 ```
 
 ---
 
 ## `nes-cli` (One-Shot Topology Controller)
 
-NES-CLI is a "stateless" CLI tool for deploying and managing queries based on YAML topology files. Unlike the REPL, `nes-cli` performs single operations and exits. The CLI is stateless in the sense that source/sink catalogs and topology configuration are always loaded from YAML files—nothing is persisted between invocations.
+NES-CLI deploys and manages queries based on YAML topology files. Each invocation performs one command and exits.
+The coordinator persists the catalog across invocations in `$XDG_STATE_HOME/nebulastream/coordinator.db`
+or `$HOME/.local/state/nebulastream/coordinator.db` when `XDG_STATE_HOME` is unset or relative.
 
-> [!NOTE]
-> **Implementation Detail:** To enable query management across CLI invocations, the CLI maintains an internal mapping of global query IDs to local query instances in `$XDG_STATE_HOME/nebucli/` (or `$HOME/.local/state/nebucli/`). This is an implementation detail and should not be relied upon.
+No command resets the catalog.
+To start from an empty catalog, stop the running queries and delete the catalog directory:
+
+```bash
+rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/nebulastream"
+```
+
+Deleting the catalog does not stop a query on a worker.
+The query keeps running, and `stop` and `status` no longer find it.
 
 ### Basic Usage
 
@@ -138,23 +147,23 @@ NES-CLI is a "stateless" CLI tool for deploying and managing queries based on YA
 nes-cli --help
 
 # Dump topology (validate and print parsed topology)
-nes-cli -t topology.yaml dump
-nes-cli -d -t topology.yaml dump  # With debug output
+nes-cli -s topology.yaml dump
+nes-cli -d -s topology.yaml dump  # With debug output
 
 # Start query from topology file
-nes-cli -t topology.yaml start
+nes-cli -s topology.yaml start
 
 # Start ad-hoc query (override topology query)
-nes-cli -t topology.yaml start 'SELECT * FROM GENERATOR_SOURCE INTO VOID_SINK'
+nes-cli -s topology.yaml start 'SELECT * FROM GENERATOR_SOURCE INTO VOID_SINK'
 
 # Check query status
-nes-cli -t topology.yaml status <query-id>
+nes-cli -s topology.yaml status <query-id>
 
 # Stop query
-nes-cli -t topology.yaml stop <query-id>
+nes-cli -s topology.yaml stop <query-id>
 
 # Stop multiple queries
-nes-cli -t topology.yaml stop <query-id-1> <query-id-2> <query-id-3>
+nes-cli -s topology.yaml stop <query-id-1> <query-id-2> <query-id-3>
 
 # Use environment variable for topology file
 export NES_TOPOLOGY_FILE=topology.yaml
@@ -162,17 +171,17 @@ nes-cli dump
 nes-cli start
 
 # Read topology from stdin
-cat topology.yaml | nes-cli -t - dump
-cat topology.yaml | nes-cli -t - start
-cat topology.yaml | nes-cli -t - start 'SELECT * FROM GENERATOR_SOURCE INTO VOID_SINK'
-cat topology.yaml | nes-cli -t - status <query-id>
-cat topology.yaml | nes-cli -t - stop <query-id>
+cat topology.yaml | nes-cli -s - dump
+cat topology.yaml | nes-cli -s - start
+cat topology.yaml | nes-cli -s - start 'SELECT * FROM GENERATOR_SOURCE INTO VOID_SINK'
+cat topology.yaml | nes-cli -s - status <query-id>
+cat topology.yaml | nes-cli -s - stop <query-id>
 
 # Works with Docker too
-cat topology.yaml | docker run -i nes-cli -t - start
-cat topology.yaml | docker run -i nes-cli -t - dump
-cat topology.yaml | docker run -i nes-cli -t - stop <query-id>
-cat topology.yaml | docker run -i nes-cli -t - status <query-id>
+cat topology.yaml | docker run -i nes-cli -s - start
+cat topology.yaml | docker run -i nes-cli -s - dump
+cat topology.yaml | docker run -i nes-cli -s - stop <query-id>
+cat topology.yaml | docker run -i nes-cli -s - status <query-id>
 ```
 
 **Flags:**
@@ -198,7 +207,7 @@ and sinks. The `query` field can contain 0, 1, or multiple query statements:
 - **Multiple queries**: `query: [...]` (array of strings)
 
 > [!NOTE]
-> Providing a query via the command line (e.g., `nes-cli -t topology.yaml start 'SELECT ...'`) will override any queries
+> Providing a query via the command line (e.g., `nes-cli -s topology.yaml start 'SELECT ...'`) will override any queries
 > defined in the topology file's `query` field.
 
 **Example: Single Query Topology**
@@ -215,7 +224,7 @@ sinks:
         type: FLOAT64
     type: Void
     config: { }
-    parser_config: { }
+    parser_config: { type: NATIVE }
 
 logical:
   - name: GENERATOR_SOURCE
@@ -258,7 +267,7 @@ sinks:
         type: FLOAT64
     type: Void
     config: { }
-    parser_config: { }
+    parser_config: { type: NATIVE }
 
 logical:
   - name: GENERATOR_SOURCE
@@ -331,7 +340,7 @@ For the equivalent SQL syntax and full usage examples, see the [Query API]({{< r
 **Checking Status:**
 
 ```bash
-nes-cli -t topology.yaml status <query-id>
+nes-cli -s topology.yaml status <query-id>
 ```
 
 Returns JSON array with query status information:
@@ -363,8 +372,8 @@ Returns JSON array with query status information:
 
 ```bash
 # Stop single query
-nes-cli -t topology.yaml stop <query-id>
+nes-cli -s topology.yaml stop <query-id>
 
 # Stop multiple queries
-nes-cli -t topology.yaml stop <id1> <id2> <id3>
+nes-cli -s topology.yaml stop <id1> <id2> <id3>
 ```

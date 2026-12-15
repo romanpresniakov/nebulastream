@@ -17,10 +17,11 @@
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <unordered_map>
+#include <utility>
 
 #include <gtest/gtest.h>
 
+#include <Configurations/ConfigLiteral.hpp>
 #include <DataTypes/DataType.hpp>
 #include <DataTypes/DataTypeProvider.hpp>
 #include <DataTypes/UnboundField.hpp>
@@ -28,13 +29,14 @@
 #include <Functions/UnboundFieldAccessLogicalFunction.hpp>
 #include <Identifiers/Identifier.hpp>
 #include <Identifiers/Identifiers.hpp>
+#include <Identifiers/QualifiedIdentifier.hpp>
 #include <Operators/LogicalOperator.hpp>
 #include <Operators/Sources/SourceDescriptorLogicalOperator.hpp>
 #include <Operators/Windows/Aggregations/WindowAggregationLogicalFunction.hpp>
 #include <Schema/Schema.hpp>
 #include <Schema/SchemaFwd.hpp>
 #include <Sources/LogicalSource.hpp>
-#include <Sources/SourceCatalog.hpp>
+#include <Sources/SourceConfigSchema.hpp>
 #include <Sources/SourceDescriptor.hpp>
 #include <Util/Strings.hpp>
 #include <fmt/format.h>
@@ -58,13 +60,19 @@ public:
             {Identifier::parse("i8"), DataTypeProvider::provideDataType(DataType::Type::INT8)}};
     }
 
-    static TypedLogicalOperator<SourceDescriptorLogicalOperator> makeSource(SourceCatalog& catalog)
+    static TypedLogicalOperator<SourceDescriptorLogicalOperator> makeSource()
     {
-        const auto logical = catalog.addLogicalSource(Identifier::parse("agg_src"), createSchema()).value();
-        const std::unordered_map<Identifier, std::string> sourceConfig{{Identifier::parse("file_path"), "/dev/null"}};
-        const std::unordered_map<Identifier, std::string> parserConfig{{Identifier::parse("type"), "CSV"}};
+        const auto logical = LogicalSource{Identifier::parse("agg_src"), createSchema()};
+        const Schema<LiteralConfigValue, Ordered> values{
+            LiteralConfigValue{QualifiedIdentifier::parse("file_path"), "/dev/null"},
+            LiteralConfigValue{QualifiedIdentifier::parse("host"), "localhost"},
+            LiteralConfigValue{QualifiedIdentifier::parse("type"), "CSV"}};
+        auto configSchema = SourceConfigSchema::create(Identifier::parse("file"), Identifier::parse("CSV")).value();
+        auto [generalConfig, pluginConfig, inputFormatterDescriptor, declaredSchema] = configSchema.resolveConfigs(values).value();
         const auto descriptor
-            = catalog.addPhysicalSource(logical, Identifier::parse("file"), Host{"localhost"}, sourceConfig, parserConfig).value();
+            = PhysicalSourceBuilder{std::move(generalConfig), std::move(pluginConfig), std::move(inputFormatterDescriptor)}
+                  .build(PhysicalSourceId{1}, *logical.getSchema(), logical.getLogicalSourceName())
+                  .value();
         return SourceDescriptorLogicalOperator::create(descriptor);
     }
 
@@ -78,8 +86,7 @@ public:
 
 TEST_F(AggregationInputTypeTest, RejectsNonNumericInput)
 {
-    SourceCatalog catalog;
-    const auto schema = makeSource(catalog)->getOutputSchema();
+    const auto schema = makeSource()->getOutputSchema();
 
     for (const auto& name : AggregationLogicalFunctionRegistry::instance().getRegisteredNames())
     {
@@ -103,8 +110,7 @@ TEST_F(AggregationInputTypeTest, RejectsNonNumericInput)
 
 TEST_F(AggregationInputTypeTest, AcceptsNumericInput)
 {
-    SourceCatalog catalog;
-    const auto schema = makeSource(catalog)->getOutputSchema();
+    const auto schema = makeSource()->getOutputSchema();
 
     for (const auto& name : AggregationLogicalFunctionRegistry::instance().getRegisteredNames())
     {

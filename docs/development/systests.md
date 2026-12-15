@@ -42,7 +42,7 @@ GlobalConfiguration worker.default_query_execution.operator_buffer_size: [4096, 
 The example above executes the whole file twice, once with each buffer size.
 Any worker configuration option can be set this way.
 The available options are numerous and change over time, so we do not enumerate them here.
-For the full set of keys, defaults, and accepted values, e.g., `default_query_optimization.join_strategy` (`HASH_JOIN` or `NESTED_LOOP_JOIN`), see the worker configuration definitions starting at `nes-runtime/interface/Configuration/WorkerConfiguration.hpp`.
+For the full set of keys, defaults, and accepted values, e.g., `default_query_execution.execution_mode` (`COMPILER` or `INTERPRETER`), see the worker configuration definitions starting at `nes-runtime/interface/Configuration/WorkerConfiguration.cpp`.
 
 ### Sources
 Sources are created via SQL statements.
@@ -54,7 +54,8 @@ Logical sources define their schema, but no data input. A query to create a logi
 `CREATE LOGICAL SOURCE input(id UINT64, data FLOAT64);`.
 
 Physical sources define concrete data inputs for logical sources. 
-These can be of different types, such as file sources, TCP sources, or generator sources. 
+These are file sources or generator sources.
+The systests test queries; a connector such as TCP or MQTT is tested in isolation by ConnTest (`nes-conn-test/`).
 Identical to the NES repl parser, you can optionally define parameters for the physical source. 
 You can provide input data for the physical source inline (via the `ATTACH INLINE` statement directly following the physical source definition), or using a file that lies in `nes-systests/testdata/` (via the `ATTACH FILE [path]` statement directly following the physical source definition).
 For both methods, whitespace in the tuples is not trimmed.
@@ -69,7 +70,7 @@ ATTACH INLINE
 3,3.5
 
 # A file source with a non-standard field delimiter and inline data
-CREATE PHYSICAL SOURCE FOR input TYPE File SET('|' AS INPUT_FORMATTER.FIELD_DELIMITER);
+CREATE PHYSICAL SOURCE FOR input TYPE File SET('|' AS CSV_INPUT_FORMATTER.FIELD_DELIMITER);
 ATTACH INLINE
 1|1.5
 2|2.5
@@ -81,12 +82,12 @@ ATTACH FILE testdata.csv
 
 # A generator source with no additional input data because it generates its data automatically.
 CREATE PHYSICAL SOURCE FOR input TYPE Generator SET(
-       'ONE' as "SOURCE".STOP_GENERATOR_WHEN_SEQUENCE_FINISHES,
-       1 AS "SOURCE".SEED,
+       'ONE' as GENERATOR_SOURCE.STOP_GENERATOR_WHEN_SEQUENCE_FINISHES,
+       1 AS GENERATOR_SOURCE.SEED,
 # Avoid using timeouts for the generator sources, it can cause flakey tests. 
-#      1000000 AS "SOURCE".MAX_RUNTIME_MS,
+#      1000000 AS GENERATOR_SOURCE.MAX_RUNTIME_MS,
 # Instead rely on self-terminating sequences
-       'SEQUENCE UINT64 0 100 1, SEQUENCE FLOAT64 0 200 1' AS "SOURCE".GENERATOR_SCHEMA
+       'SEQUENCE UINT64 0 100 1, SEQUENCE FLOAT64 0 200 1' AS GENERATOR_SOURCE.GENERATOR_SCHEMA
 );
 ```
 
@@ -98,14 +99,14 @@ The accepted options are mostly the same as when creating a source via a `CREATE
 The only difference is that a schema must be given via the options `SOURCE.SCHEMA` using the `SCHEMA` function.
 
 You cannot use the `ATTACH` statement to pipe a file or inline data into the source. 
-To use a file input, use the `SOURCE.FILE_PATH` option. If no absolute path is given, the systest framework assumes
+To use a file input, use the `FILE_SOURCE.FILE_PATH` option. If no absolute path is given, the systest framework assumes
 the test data directory of the systest as the root directory.
 
 Example:
 ```sql
 SELECT ID, VALUE, TIMESTAMP
 FROM File(
-	'small/stream8.csv' AS "SOURCE".FILE_PATH,
+	'small/stream8.csv' AS FILE_SOURCE.FILE_PATH,
 	'CSV' AS INPUT_FORMATTER."TYPE",
 	SCHEMA(id UINT64, value UINT64, timestamp UINT64) AS "SOURCE"."SCHEMA")
 INTO output;
@@ -130,7 +131,7 @@ Instead of naming the sink, you can create the anonymous sink by writing `[TYPE]
 The accepted options are mostly the same as when creating a sink via a `CREATE SINK` statement.
 The only difference is that a schema CAN OPTIONALLY be given via the options `SINK.SCHEMA` using the `SCHEMA` function.
 If no schema is given, the schema is inferred automatically.
-Anonymous sinks are also able to configure the output formatter via `OUTPUT_FORMATTER.*` parameters.
+Anonymous sinks select the output format via `OUTPUT_FORMATTER."TYPE"` and configure formatter-specific options via namespaces such as `CSV_OUTPUT_FORMATTER.*`.
 
 Because the systest framework automatically sets the sink file paths, `File` and `Generator` sinks can be created
 without any options. 
@@ -144,7 +145,7 @@ INTO File();
 
 SELECT ID, VALUE, TIMESTAMP
 FROM input_source
-INTO File(SCHEMA(ID UINT64, VALUE VARSIZED, TIMESTAMP UINT64) AS "SINK"."SCHEMA", FALSE AS "OUTPUT_FORMATTER".QUOTE_STRINGS);
+INTO File(SCHEMA(ID UINT64, VALUE VARSIZED, TIMESTAMP UINT64) AS "SINK"."SCHEMA", FALSE AS CSV_OUTPUT_FORMATTER.QUOTE_STRINGS);
 
 SELECT ID, VALUE, TIMESTAMP
 FROM input_source
@@ -244,9 +245,10 @@ The `-t`/`--testLocations` flag accepts one or more values, each of which can be
 - Multiple locations at once: `-t dir1 dir2 /path/to/test.test`
 
 By default, the systest runner discovers tests in `nes-systests/` (recursively). Passing directories via `-t` replaces that default, so `-t dirA dirB` discovers in `dirA` and `dirB` only.
+Test names, and the names of their sources and sinks, are relative to that directory, the test root. `--testRoot <dir>` sets it, e.g. for a systest binary that runs outside its build tree.
 
 Tests can also be filtered by group (`-g group1 group2`, `-e excludedGroup`).
-Tests can be run with specific configuration settings (`-- --worker.total_memory_in_bytes=81920000`).
+Tests can be run with specific configuration settings (`-- --worker.total_memory_in_bytes=128MiB`).
 Permanent exclusions can be configured via `--disableConfigFile` (defaulting to `${TEST_CONFIGURATION_DIR}/systest-disable.yaml`) and can be ignored per run with `--ignoreDisableConfigFile`. The disable config file understands `exclude_groups` and `disabled_test_files`.
 To measure the execution time of tests use the benchmark mode (`-b`).
 To send queries to remote workers, use remote mode (`-r` or `--remote`).
@@ -346,12 +348,12 @@ BobJones
 ```sql
 SELECT id, value, timestamp
 FROM File(
-    'small/stream8.csv' AS "SOURCE".FILE_PATH,
+    'small/stream8.csv' AS FILE_SOURCE.FILE_PATH,
     'source-node:8080' AS "SOURCE"."HOST",
     'CSV' AS INPUT_FORMATTER."TYPE",
     SCHEMA(id UINT64, value UINT64, timestamp UINT64) AS "SOURCE"."SCHEMA")
 INTO File(
-    'CSV' AS "SINK".OUTPUT_FORMAT);
+    'CSV' AS OUTPUT_FORMATTER."TYPE");
 ----
 1,1,12
 1,2,23

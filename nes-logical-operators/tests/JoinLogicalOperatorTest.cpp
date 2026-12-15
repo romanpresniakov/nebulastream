@@ -16,11 +16,13 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include <utility>
+
+#include <Configurations/ConfigLiteral.hpp>
 #include <DataTypes/DataType.hpp>
 #include <DataTypes/DataTypeProvider.hpp>
 #include <DataTypes/UnboundField.hpp>
@@ -28,6 +30,8 @@
 #include <Functions/FieldAccessLogicalFunction.hpp>
 #include <Functions/LogicalFunction.hpp>
 #include <Identifiers/Identifier.hpp>
+#include <Identifiers/Identifiers.hpp>
+#include <Identifiers/QualifiedIdentifier.hpp>
 #include <Operators/LogicalOperator.hpp>
 #include <Operators/Sinks/SinkLogicalOperator.hpp>
 #include <Operators/Sources/SourceDescriptorLogicalOperator.hpp>
@@ -36,18 +40,15 @@
 #include <Schema/Schema.hpp>
 #include <Schema/SchemaFwd.hpp>
 #include <Serialization/QueryPlanSerializationUtil.hpp>
-#include <Sinks/SinkCatalog.hpp>
+#include <Sinks/SinkConfigSchema.hpp>
 #include <Sinks/SinkDescriptor.hpp>
 #include <Sources/LogicalSource.hpp>
-#include <Sources/SourceCatalog.hpp>
+#include <Sources/SourceConfigSchema.hpp>
 #include <Sources/SourceDescriptor.hpp>
-#include <Util/UUID.hpp>
 #include <WindowTypes/Measures/TimeCharacteristic.hpp>
 #include <WindowTypes/Measures/TimeMeasure.hpp>
 #include <WindowTypes/Types/TimeBasedWindowType.hpp>
 #include <WindowTypes/Types/TumblingWindow.hpp>
-#include <DistributedQuery.hpp>
-#include <QueryId.hpp>
 
 namespace NES
 {
@@ -84,22 +85,28 @@ public:
     static std::vector<Identifier> rightFieldNames() { return {Identifier::parse("right_id"), Identifier::parse("right_value")}; }
 
     static TypedLogicalOperator<SourceDescriptorLogicalOperator>
-    makeSource(SourceCatalog& catalog, std::string_view name, const Schema<UnqualifiedUnboundField, Ordered>& schema)
+    makeSource(std::string_view name, const Schema<UnqualifiedUnboundField, Ordered>& schema)
     {
-        const auto logical = catalog.addLogicalSource(Identifier::parse(std::string{name}), schema).value();
-        const std::unordered_map<Identifier, std::string> sourceConfig{{Identifier::parse("file_path"), "/dev/null"}};
-        const std::unordered_map<Identifier, std::string> parserConfig{{Identifier::parse("type"), "CSV"}};
+        const auto logical = LogicalSource{Identifier::parse(std::string{name}), schema};
+        const Schema<LiteralConfigValue, Ordered> values{
+            LiteralConfigValue{QualifiedIdentifier::parse("file_path"), "/dev/null"},
+            LiteralConfigValue{QualifiedIdentifier::parse("host"), "localhost"},
+            LiteralConfigValue{QualifiedIdentifier::parse("type"), "CSV"}};
+        auto configSchema = SourceConfigSchema::create(Identifier::parse("File"), Identifier::parse("CSV")).value();
+        auto [generalConfig, pluginConfig, inputFormatterDescriptor, declaredSchema] = configSchema.resolveConfigs(values).value();
         const auto descriptor
-            = catalog.addPhysicalSource(logical, Identifier::parse("file"), Host{"localhost"}, sourceConfig, parserConfig).value();
+            = PhysicalSourceBuilder{std::move(generalConfig), std::move(pluginConfig), std::move(inputFormatterDescriptor)}
+                  .build(PhysicalSourceId{1}, *logical.getSchema(), logical.getLogicalSourceName())
+                  .value();
         return SourceDescriptorLogicalOperator::create(descriptor);
     }
 
     /// Build a left_id = right_id equi-join over two file sources. Schema inference happens in the children-ctor, so the returned
-    /// operator already has its output schema bound. The catalog must outlive the returned operator.
-    static TypedLogicalOperator<JoinLogicalOperator> buildInferredJoin(SourceCatalog& catalog, JoinLogicalOperator::JoinType joinType)
+    /// operator already has its output schema bound.
+    static TypedLogicalOperator<JoinLogicalOperator> buildInferredJoin(JoinLogicalOperator::JoinType joinType)
     {
-        const auto leftSource = makeSource(catalog, "left_src", createLeftSchema());
-        const auto rightSource = makeSource(catalog, "right_src", createRightSchema());
+        const auto leftSource = makeSource("left_src", createLeftSchema());
+        const auto rightSource = makeSource("right_src", createRightSchema());
 
         auto joinFunction = EqualsLogicalFunction{
             FieldAccessLogicalFunction{leftSource->getOutputSchema().getFieldByName(Identifier::parse("left_id")).value()},
@@ -135,12 +142,19 @@ public:
             {Identifier::parse("END"), u64}};
     }
 
-    static SinkDescriptor
-    createSinkDescriptor(SinkCatalog& sinkCatalog, const Identifier& sinkName, const Schema<UnqualifiedUnboundField, Ordered>& schema)
+    static SinkDescriptor createSinkDescriptor(const Identifier& sinkName, const Schema<UnqualifiedUnboundField, Ordered>& schema)
     {
-        const std::unordered_map<Identifier, std::string> sinkConfig{
-            {Identifier::parse("FILE_PATH"), "/dev/null"}, {Identifier::parse("OUTPUT_FORMAT"), "CSV"}};
-        return sinkCatalog.addSinkDescriptor(sinkName, schema, Identifier::parse("file"), Host{"localhost"}, sinkConfig, {}).value();
+        auto resolved = SinkConfigSchema::create(Identifier::parse("file"), Identifier::parse("CSV"))
+                            .value()
+                            .resolveConfigs(
+                                Schema<LiteralConfigValue, Ordered>{
+                                    LiteralConfigValue{QualifiedIdentifier::parse("FILE_PATH"), "/dev/null"},
+                                    LiteralConfigValue{QualifiedIdentifier::parse("HOST"), "localhost"},
+                                    LiteralConfigValue{QualifiedIdentifier::parse("OUTPUT_FORMATTER.TYPE"), "CSV"}})
+                            .value();
+        auto [generalConfig, sinkSchema, pluginSinkConfig, outputFormatterDescriptor] = std::move(resolved);
+        return SinkDescriptor::createNamed(
+            INVALID_SINK_ID, sinkName, schema, std::move(generalConfig), std::move(pluginSinkConfig), std::move(outputFormatterDescriptor));
     }
 };
 
@@ -161,16 +175,14 @@ TEST_F(JoinLogicalOperatorTest, GetJoinType)
           JoinLogicalOperator::JoinType::OUTER_RIGHT_JOIN,
           JoinLogicalOperator::JoinType::OUTER_FULL_JOIN})
     {
-        SourceCatalog catalog;
-        const auto join = buildInferredJoin(catalog, joinType);
+        const auto join = buildInferredJoin(joinType);
         EXPECT_EQ(join->getJoinType(), joinType);
     }
 }
 
 TEST_F(JoinLogicalOperatorTest, LeftOuterJoinMarksRightFieldsNullableAndPreservesLeft)
 {
-    SourceCatalog catalog;
-    const auto join = buildInferredJoin(catalog, JoinLogicalOperator::JoinType::OUTER_LEFT_JOIN);
+    const auto join = buildInferredJoin(JoinLogicalOperator::JoinType::OUTER_LEFT_JOIN);
     const auto outputSchema = join->getOutputSchema();
 
     for (const auto& fieldName : leftFieldNames())
@@ -190,8 +202,7 @@ TEST_F(JoinLogicalOperatorTest, LeftOuterJoinMarksRightFieldsNullableAndPreserve
 
 TEST_F(JoinLogicalOperatorTest, RightOuterJoinMarksLeftFieldsNullableAndPreservesRight)
 {
-    SourceCatalog catalog;
-    const auto join = buildInferredJoin(catalog, JoinLogicalOperator::JoinType::OUTER_RIGHT_JOIN);
+    const auto join = buildInferredJoin(JoinLogicalOperator::JoinType::OUTER_RIGHT_JOIN);
     const auto outputSchema = join->getOutputSchema();
 
     for (const auto& fieldName : leftFieldNames())
@@ -211,8 +222,7 @@ TEST_F(JoinLogicalOperatorTest, RightOuterJoinMarksLeftFieldsNullableAndPreserve
 
 TEST_F(JoinLogicalOperatorTest, FullOuterJoinMarksBothSidesNullable)
 {
-    SourceCatalog catalog;
-    const auto join = buildInferredJoin(catalog, JoinLogicalOperator::JoinType::OUTER_FULL_JOIN);
+    const auto join = buildInferredJoin(JoinLogicalOperator::JoinType::OUTER_FULL_JOIN);
     const auto outputSchema = join->getOutputSchema();
 
     for (const auto& fieldName : leftFieldNames())
@@ -232,8 +242,7 @@ TEST_F(JoinLogicalOperatorTest, FullOuterJoinMarksBothSidesNullable)
 
 TEST_F(JoinLogicalOperatorTest, InnerJoinDoesNotMarkAnyFieldsNullable)
 {
-    SourceCatalog catalog;
-    const auto join = buildInferredJoin(catalog, JoinLogicalOperator::JoinType::INNER_JOIN);
+    const auto join = buildInferredJoin(JoinLogicalOperator::JoinType::INNER_JOIN);
     const auto outputSchema = join->getOutputSchema();
 
     for (const auto& fieldName : leftFieldNames())
@@ -258,8 +267,7 @@ TEST_F(JoinLogicalOperatorTest, WindowStartEndFieldsAreNotNullableForOuterJoins)
           JoinLogicalOperator::JoinType::OUTER_RIGHT_JOIN,
           JoinLogicalOperator::JoinType::OUTER_FULL_JOIN})
     {
-        SourceCatalog catalog;
-        const auto join = buildInferredJoin(catalog, joinType);
+        const auto join = buildInferredJoin(joinType);
         const auto outputSchema = join->getOutputSchema();
 
         const auto startField = outputSchema.getFieldByName(join->getStartField().getFullyQualifiedName());
@@ -279,18 +287,16 @@ TEST_F(JoinLogicalOperatorTest, ReflectionRoundTripPreservesOuterJoinTypes)
           JoinLogicalOperator::JoinType::OUTER_RIGHT_JOIN,
           JoinLogicalOperator::JoinType::OUTER_FULL_JOIN})
     {
-        SourceCatalog catalog;
-        SinkCatalog sinkCatalog;
-        const auto join = buildInferredJoin(catalog, joinType);
+        const auto join = buildInferredJoin(joinType);
 
         const bool leftNullable
             = joinType == JoinLogicalOperator::JoinType::OUTER_RIGHT_JOIN || joinType == JoinLogicalOperator::JoinType::OUTER_FULL_JOIN;
         const bool rightNullable
             = joinType == JoinLogicalOperator::JoinType::OUTER_LEFT_JOIN || joinType == JoinLogicalOperator::JoinType::OUTER_FULL_JOIN;
         const auto sinkDescriptor
-            = createSinkDescriptor(sinkCatalog, Identifier::parse("test_sink"), createJoinOutputSchema(leftNullable, rightNullable));
+            = createSinkDescriptor(Identifier::parse("test_sink"), createJoinOutputSchema(leftNullable, rightNullable));
         const auto sinkOp = SinkLogicalOperator::create(sinkDescriptor).withChildrenUnsafe({join});
-        const LogicalPlan plan{QueryId::create(LocalQueryId{generateUUID()}, getNextDistributedQueryId()), {sinkOp->withInferredSchema()}};
+        const LogicalPlan plan{QueryId{1}, {sinkOp->withInferredSchema()}};
 
         const auto serialized = QueryPlanSerializationUtil::serializeQueryPlan(plan);
         const auto restored = QueryPlanSerializationUtil::deserializeQueryPlan(serialized);

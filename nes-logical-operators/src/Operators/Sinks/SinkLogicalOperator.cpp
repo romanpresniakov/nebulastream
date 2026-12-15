@@ -28,7 +28,6 @@
 #include <variant>
 #include <vector>
 
-#include <Configurations/Descriptor.hpp>
 #include <DataTypes/UnboundField.hpp>
 #include <Identifiers/Identifier.hpp>
 #include <Identifiers/Identifiers.hpp>
@@ -134,16 +133,12 @@ void SinkLogicalOperator::inferLocalSchema()
 
     auto inputSchema = child->getOutputSchema();
     auto unboundInputSchema = unbind(inputSchema);
-    /// Set unordered schema for sinks not declared with a target schema.
-    /// Schema<Field, Unordered> order is determined in a stage
-    if (std::holds_alternative<AnonymousSinkDescriptor>(sinkDescriptor->underlying))
+    /// An anonymous sink without an explicit schema gets the child's fields, and a later stage decides their order.
+    if (auto* anonymousSinkDescriptor = std::get_if<AnonymousSinkDescriptor>(&sinkDescriptor->underlying);
+        anonymousSinkDescriptor != nullptr and std::holds_alternative<std::monostate>(anonymousSinkDescriptor->getSchema()))
     {
-        auto& anonymousSinkDescriptor = std::get<AnonymousSinkDescriptor>(sinkDescriptor->underlying);
-        if (std::holds_alternative<std::monostate>(anonymousSinkDescriptor.getSchema()))
-        {
-            anonymousSinkDescriptor.schema = std::make_shared<const Schema<UnqualifiedUnboundField, Unordered>>(
-                unboundInputSchema | std::ranges::to<Schema<UnqualifiedUnboundField, Unordered>>());
-        }
+        anonymousSinkDescriptor->schema = std::make_shared<const Schema<UnqualifiedUnboundField, Unordered>>(
+            unboundInputSchema | std::ranges::to<Schema<UnqualifiedUnboundField, Unordered>>());
     }
     else
     {
@@ -265,8 +260,9 @@ SinkLogicalOperator SinkLogicalOperator::withSinkDescriptor(SinkDescriptor sinkD
 Reflected Reflector<TypedLogicalOperator<SinkLogicalOperator>>::operator()(
     const TypedLogicalOperator<SinkLogicalOperator>& op, const ReflectionContext& context) const
 {
-    return context.reflect(detail::ReflectedSinkLogicalOperator{
-        .operatorId = op.getId(), .sinkDescriptor = op->getSinkDescriptor(), .sinkName = op->getSinkName()});
+    return context.reflect(
+        detail::ReflectedSinkLogicalOperator{
+            .operatorId = op.getId(), .sinkDescriptor = op->getSinkDescriptor(), .sinkName = op->getSinkName()});
 }
 
 Unreflector<TypedLogicalOperator<SinkLogicalOperator>>::Unreflector(ContextType plan) : plan(std::move(plan))

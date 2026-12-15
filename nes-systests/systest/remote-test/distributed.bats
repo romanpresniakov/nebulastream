@@ -53,6 +53,8 @@ INSTANCE_PID=0
 setup() {
   mkdir -p "$NES_TEST_TMP_DIR"
   export TMP_DIR=$(mktemp -d -p "$NES_TEST_TMP_DIR")
+  # Give the unprivileged nes user (uid 10000) and any host user access.
+  chmod -R a+rwX "$TMP_DIR"
 
   cd "$TMP_DIR" || exit
 
@@ -62,7 +64,7 @@ setup() {
 }
 
 teardown() {
-  docker compose down -v || true
+  nes_distributed_teardown
 }
 
 function setup_distributed() {
@@ -78,7 +80,7 @@ function setup_distributed() {
       local host=$(yq -r ".workers[$i].host" "$topology" | cut -d':' -f1)
       yq ".workers[$i].config" "$topology" > "$config_dir/$host.yaml"
       # Each worker container reserves its declared total_memory_in_bytes on this single host, so accumulate the
-      # per-worker budgets (topologies that declare none contribute nothing) to check their sum against host RAM below.
+      # per-worker budgets (topologies that declare none contribute nothing) to compare their sum with host RAM below.
       if grep -q 'total_memory_in_bytes' "$config_dir/$host.yaml"; then
         local budget=$(yq -r '.worker.total_memory_in_bytes' "$config_dir/$host.yaml")
         required_bytes=$((required_bytes + budget))
@@ -105,17 +107,14 @@ function setup_distributed() {
   rm -rf "$config_dir"
 
   $NES_DIR/nes-systests/systest/remote-test/create_compose.sh "$1" >docker-compose.yaml
-  local compose_output exit_code=0
-  compose_output=$(docker compose up -d --wait 2>&1) || exit_code=$?
-  if [ "$exit_code" -ne 0 ]; then
-    echo "# [docker compose up] (status=$exit_code):" >&3
-    while IFS= read -r line; do echo "#   $line" >&3; done <<< "$compose_output"
-  fi
-  return $exit_code
+  nes_distributed_start
 }
 
 docker_systest() {
-  docker compose exec systest systest --log-path $CONTAINER_WORKDIR/systest.log --data /data  --workingDir $CONTAINER_WORKDIR/systest-workdir "$@" >&3
+  # Compose mounts the checkout at $NES_DIR.
+  # The tests and the disable list come from the mount, not from the source paths compiled into the systest binary.
+  docker compose exec systest systest --log-path $CONTAINER_WORKDIR/systest.log --data /data  --workingDir $CONTAINER_WORKDIR/systest-workdir \
+    --testRoot $NES_DIR/nes-systests/ --disableConfigFile $NES_DIR/nes-systests/configs/systest-disable.yaml "$@" >&3
 }
 
 # Inference systests convert ONNX models with the OpenVINO converter. When `ovc` is not
@@ -127,13 +126,13 @@ fi
 
 @test "two node systest" {
   setup_distributed $NES_DIR/nes-systests/configs/topologies/two-node-with-interpreter.yaml
-  run docker_systest -e large tcp "${EXTRA_EXCLUDE_GROUPS[@]}" --clusterConfig $NES_DIR/nes-systests/configs/topologies/two-node-with-interpreter.yaml --remote
+  run docker_systest -e large "${EXTRA_EXCLUDE_GROUPS[@]}" --clusterConfig $NES_DIR/nes-systests/configs/topologies/two-node-with-interpreter.yaml --remote
   [ "$status" -eq 0 ]
 }
 
 @test "8 node systest" {
   setup_distributed $NES_DIR/nes-systests/configs/topologies/8-node.yaml
-  run docker_systest -e large tcp "${EXTRA_EXCLUDE_GROUPS[@]}" --clusterConfig $NES_DIR/nes-systests/configs/topologies/8-node.yaml --remote
+  run docker_systest -e large "${EXTRA_EXCLUDE_GROUPS[@]}" --clusterConfig $NES_DIR/nes-systests/configs/topologies/8-node.yaml --remote
   [ "$status" -eq 0 ]
 }
 
@@ -142,6 +141,11 @@ fi
     skip "Docker-based large tests disabled"
   fi
   setup_distributed $NES_DIR/nes-systests/configs/topologies/two-node-more-capacity.yaml
-  run docker_systest -g large -e tcp "${EXTRA_EXCLUDE_GROUPS[@]}" --clusterConfig $NES_DIR/nes-systests/configs/topologies/two-node.yaml --remote
+  # -e needs at least one group.
+  local exclude=()
+  if [ ${#EXTRA_EXCLUDE_GROUPS[@]} -gt 0 ]; then
+    exclude=(-e "${EXTRA_EXCLUDE_GROUPS[@]}")
+  fi
+  run docker_systest -g large "${exclude[@]}" --query-timeout 1200 --clusterConfig $NES_DIR/nes-systests/configs/topologies/two-node.yaml --remote
   [ "$status" -eq 0 ]
 }

@@ -11,18 +11,22 @@
     See the License for the specific language governing permissions and
     limitations under the License.
 */
+#include <Watermark/MultiOriginWatermarkProcessor.hpp>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <ranges>
+#include <span>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 #include <Identifiers/Identifiers.hpp>
 #include <Sequencing/NonBlockingMonotonicSeqQueue.hpp>
 #include <Sequencing/SequenceData.hpp>
 #include <Time/Timestamp.hpp>
-#include <Watermark/MultiOriginWatermarkProcessor.hpp>
 #include <fmt/ranges.h>
 #include <ErrorHandling.hpp>
 
@@ -42,14 +46,16 @@ std::shared_ptr<MultiOriginWatermarkProcessor> MultiOriginWatermarkProcessor::cr
     return std::make_shared<MultiOriginWatermarkProcessor>(origins);
 }
 
-Timestamp MultiOriginWatermarkProcessor::updateWatermark(Timestamp ts, SequenceData sequenceData, OriginId origin) const
+MultiOriginWatermarkProcessor::WatermarkUpdate
+MultiOriginWatermarkProcessor::updateWatermark(Timestamp ts, SequenceData sequenceData, OriginId origin) const
 {
     bool found = false;
+    bool advanced = false;
     for (size_t originIndex = 0; originIndex < origins.size(); ++originIndex)
     {
         if (origins[originIndex] == origin)
         {
-            watermarkProcessors[originIndex]->emplace(sequenceData, ts.getRawValue());
+            advanced |= watermarkProcessors[originIndex]->emplace(sequenceData, ts.getRawValue());
             found = true;
         }
     }
@@ -59,7 +65,18 @@ Timestamp MultiOriginWatermarkProcessor::updateWatermark(Timestamp ts, SequenceD
         origin,
         origins.size(),
         fmt::join(origins, ","));
-    return getCurrentWatermark();
+    auto global = UINT64_MAX;
+    auto originWatermark = UINT64_MAX;
+    for (const auto& [currentOrigin, processor] : std::views::zip(origins, watermarkProcessors))
+    {
+        const auto value = processor->getCurrentValue();
+        global = std::min(global, value);
+        if (currentOrigin == origin)
+        {
+            originWatermark = value;
+        }
+    }
+    return {.global = Timestamp(global), .origin = Timestamp(originWatermark), .originAdvanced = advanced};
 }
 
 std::string MultiOriginWatermarkProcessor::getCurrentStatus()
@@ -70,6 +87,32 @@ std::string MultiOriginWatermarkProcessor::getCurrentStatus()
         ss << " id=" << origins[originIndex] << " watermark=" << watermarkProcessors[originIndex]->getCurrentValue();
     }
     return ss.str();
+}
+
+Timestamp MultiOriginWatermarkProcessor::getCurrentWatermark(const OriginId origin) const
+{
+    for (const auto& [currentOrigin, processor] : std::views::zip(origins, watermarkProcessors))
+    {
+        if (currentOrigin == origin)
+        {
+            return Timestamp(processor->getCurrentValue());
+        }
+    }
+    INVARIANT(false, "watermark requested for non existing origin={}", origin);
+    std::unreachable();
+}
+
+void MultiOriginWatermarkProcessor::getCurrentWatermarks(const std::span<Timestamp> out) const
+{
+    PRECONDITION(
+        out.size() == origins.size(),
+        "The output has space for {} watermarks, but the processor tracks {} origins",
+        out.size(),
+        origins.size());
+    for (auto&& [target, processor] : std::views::zip(out, watermarkProcessors))
+    {
+        target = Timestamp(processor->getCurrentValue());
+    }
 }
 
 Timestamp MultiOriginWatermarkProcessor::getCurrentWatermark() const

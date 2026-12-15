@@ -23,6 +23,7 @@
 #include <Time/Timestamp.hpp>
 #include <Util/Logger/Logger.hpp>
 #include <magic_enum/magic_enum.hpp>
+#include <nautilus/inline.hpp>
 #include <sanitizer/asan_interface.h>
 #include <ErrorHandling.hpp>
 
@@ -48,7 +49,7 @@ MemorySegment::MemorySegment(
     const uint32_t size,
     std::function<void(MemorySegment*, BufferRecycler*)>&& recycleFunction,
     uint8_t* controlBlock) /// NOLINT (readability-non-const-parameter)
-    : ptr(ptr), size(size), controlBlock(new(controlBlock) BufferControlBlock(this, std::move(recycleFunction)))
+    : ptr(ptr), size(size), controlBlock(new (controlBlock) BufferControlBlock(this, std::move(recycleFunction)))
 {
     INVARIANT(this->ptr, "invalid pointer");
     INVARIANT(this->size, "invalid size={}", this->size);
@@ -139,6 +140,7 @@ bool BufferControlBlock::prepare(const std::shared_ptr<BufferRecycler>& recycler
     {
         const auto previousOwner = std::exchange(this->owningBufferRecycler, recycler);
         INVARIANT(previousOwner == nullptr, "Buffer should not retain a reference to its owner while unused");
+        watermark = Timestamp(Timestamp::INVALID_VALUE);
         return true;
     }
     NES_ERROR("Invalid reference counter: {}", expected);
@@ -197,11 +199,14 @@ bool BufferControlBlock::release()
     const uint32_t prevRefCnt = referenceCounter.fetch_sub(1);
     if (prevRefCnt == 1)
     {
-        for (auto&& child : children)
+        /// Moving the list into a local frees its storage at the end of this block, while clear() would keep it.
+        /// The control block of a pooled buffer exists as long as its buffer manager, and the pool reuses its buffers in FIFO order,
+        /// so kept storage would add up to one list for every pooled buffer that ever held children.
+        const auto releasedChildren = std::exchange(children, {});
+        for (auto* child : releasedChildren)
         {
             child->controlBlock->release();
         }
-        children.clear();
 #ifdef NES_DEBUG_TUPLE_BUFFER_LEAKS
         {
             std::unique_lock lock(owningThreadsMutex);
@@ -234,72 +239,72 @@ BufferControlBlock::ThreadOwnershipInfo::ThreadOwnershipInfo() : threadName("NOT
 /// ------------------ Utility functions for TupleBuffer ------------------------
 /// -----------------------------------------------------------------------------
 
-uint64_t BufferControlBlock::getNumberOfTuples() const noexcept
+NAUTILUS_INLINE uint64_t BufferControlBlock::getNumberOfTuples() const noexcept
 {
     return numberOfTuples;
 }
 
-void BufferControlBlock::setNumberOfTuples(const uint64_t numberOfTuples)
+NAUTILUS_INLINE void BufferControlBlock::setNumberOfTuples(const uint64_t numberOfTuples)
 {
     this->numberOfTuples = numberOfTuples;
 }
 
-Timestamp BufferControlBlock::getWatermark() const noexcept
+NAUTILUS_INLINE Timestamp BufferControlBlock::getWatermark() const noexcept
 {
     return watermark;
 }
 
-void BufferControlBlock::setWatermark(const Timestamp watermark)
+NAUTILUS_INLINE void BufferControlBlock::setWatermark(const Timestamp watermark)
 {
     this->watermark = watermark;
 }
 
-SequenceNumber BufferControlBlock::getSequenceNumber() const noexcept
+NAUTILUS_INLINE SequenceNumber BufferControlBlock::getSequenceNumber() const noexcept
 {
     return sequenceNumber;
 }
 
-void BufferControlBlock::setSequenceNumber(const SequenceNumber sequenceNumber)
+NAUTILUS_INLINE void BufferControlBlock::setSequenceNumber(const SequenceNumber sequenceNumber)
 {
     this->sequenceNumber = sequenceNumber;
 }
 
-ChunkNumber BufferControlBlock::getChunkNumber() const noexcept
+NAUTILUS_INLINE ChunkNumber BufferControlBlock::getChunkNumber() const noexcept
 {
     return chunkNumber;
 }
 
-void BufferControlBlock::setChunkNumber(const ChunkNumber chunkNumber)
+NAUTILUS_INLINE void BufferControlBlock::setChunkNumber(const ChunkNumber chunkNumber)
 {
     this->chunkNumber = chunkNumber;
 }
 
-bool BufferControlBlock::isLastChunk() const noexcept
+NAUTILUS_INLINE bool BufferControlBlock::isLastChunk() const noexcept
 {
     return lastChunk;
 }
 
-void BufferControlBlock::setLastChunk(const bool lastChunk)
+NAUTILUS_INLINE void BufferControlBlock::setLastChunk(const bool lastChunk)
 {
     this->lastChunk = lastChunk;
 }
 
-void BufferControlBlock::setCreationTimestamp(const Timestamp timestamp)
+NAUTILUS_INLINE void BufferControlBlock::setCreationTimestamp(const Timestamp timestamp)
 {
     this->creationTimestamp = timestamp;
 }
 
-Timestamp BufferControlBlock::getCreationTimestamp() const noexcept
+NAUTILUS_INLINE Timestamp BufferControlBlock::getCreationTimestamp() const noexcept
 {
     return creationTimestamp;
 }
 
-OriginId BufferControlBlock::getOriginId() const noexcept
+NAUTILUS_INLINE OriginId BufferControlBlock::getOriginId() const noexcept
 {
     return originId;
 }
 
-void BufferControlBlock::setOriginId(const OriginId originId)
+NAUTILUS_INLINE void BufferControlBlock::setOriginId(const OriginId originId)
 {
     this->originId = originId;
 }
@@ -317,13 +322,17 @@ ChildBufferIndex BufferControlBlock::storeChildBuffer(BufferControlBlock* contro
 
 bool BufferControlBlock::loadChildBuffer(const ChildBufferIndex index, BufferControlBlock*& control, uint8_t*& ptr, uint32_t& size) const
 {
-    PRECONDITION(index.getRawValue() < children.size(), "Index={} is out of range={}", index, children.size());
-
-    auto* child = children[index.getRawValue()];
+    auto* const child = getChildBuffer(index);
     control = child->controlBlock->retain();
     ptr = child->ptr;
     size = child->size;
 
     return true;
+}
+
+NAUTILUS_INLINE MemorySegment* BufferControlBlock::getChildBuffer(const ChildBufferIndex index) const
+{
+    PRECONDITION(index.getRawValue() < children.size(), "Index={} is out of range={}", index, children.size());
+    return children[index.getRawValue()];
 }
 }

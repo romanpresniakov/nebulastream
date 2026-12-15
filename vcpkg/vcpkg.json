@@ -3,7 +3,7 @@
   "version-string": "latest",
   "homepage": "https://nebula.stream",
   "description": "Data Management for the Internet of Things.",
-  "builtin-baseline": "4334d8b4c8916018600212ab4dd4bbdc343065d1",
+  "builtin-baseline": "cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3",
   "$comment": [
     "BEWARE: changing the baseline might change the expected ANTLR_VERSION",
     "        supplied to cmake by the antlr4 dependency.",
@@ -16,6 +16,12 @@
       "description": "enables mqtt sources and sinks",
       "dependencies": [
         "paho-mqttpp3"
+      ]
+    },
+    "kafka": {
+      "description": "enables the kafka sink",
+      "dependencies": [
+        "librdkafka"
       ]
     },
     "mlir": {
@@ -37,8 +43,10 @@
     "boost-filesystem",
     "boost-graph",
     "boost-process",
+    "boost-scope",
     "boost-system",
     "boost-url",
+    "c-ares",
     "cpptrace",
     "date",
     "fmt",
@@ -69,6 +77,7 @@
     "rapidcheck"
   ],
   "default-features": [
-    "mqtt"
+    "mqtt",
+    "kafka"
   ]
 }

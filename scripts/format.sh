@@ -38,22 +38,22 @@ log_fatal() {
 }
 
 
-if [ -x "$(command -v clang-format-19)" ]
+if [ -x "$(command -v clang-format-22)" ]
 then
-    CLANG_FORMAT="clang-format-19"
-elif [ -x "$(command -v clang-format)" ] && clang-format --version | grep "version 19" > /dev/null
+    CLANG_FORMAT="clang-format-22"
+elif [ -x "$(command -v clang-format)" ] && clang-format --version | grep "version 22" > /dev/null
 then
     CLANG_FORMAT="clang-format"
 else
-    log_fatal could not find clang-format 19 in PATH, please install.
+    log_fatal could not find clang-format 22 in PATH, please install.
 fi
 
 if [ -x "$(command -v rustfmt)" ]
 then
     RUSTFMT="rustfmt"
-    if ! rustfmt --edition 2024 --help > /dev/null 2>&1
+    if ! RUSTFMT_ERROR=$("$RUSTFMT" --edition 2024 --help 2>&1)
     then
-        log_fatal rustfmt does not support 2024 edition, please update rustfmt.
+        log_fatal "Could not run rustfmt with edition 2024. Install rustfmt for the active toolchain, or update it to support edition 2024.\n${RUSTFMT_ERROR}"
     fi
 else
     log_fatal could not find rustfmt in PATH, please install.

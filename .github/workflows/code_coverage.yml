@@ -24,13 +24,6 @@ on:
 
 jobs:
   build-code-coverage-pr-branch:
-    env:
-      SCCACHE_BUCKET: ${{ secrets.SCCACHE_CACHE_BUCKET }}
-      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_CACHE_ENDPOINT }}
-      SCCACHE_REGION: auto
-      SCCACHE_S3_USE_SSL: "true"
-      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_CACHE_ACCESS_KEY }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_CACHE_SECRET_KEY }}
     timeout-minutes: 90
     runs-on: [ self-hosted, linux, Build, "${{matrix.platform}}" ]
     strategy:
@@ -42,23 +35,39 @@ jobs:
         uses: actions/checkout@v5
         with:
           ref: ${{ inputs.head_sha }}
+      - uses: ./.github/steps/setup-sccache
+        with:
+          bucket: ${{ secrets.SCCACHE_CACHE_BUCKET }}
+          endpoint: ${{ secrets.SCCACHE_CACHE_ENDPOINT }}
+          access_key: ${{ secrets.SCCACHE_CACHE_ACCESS_KEY }}
+          secret_key: ${{ secrets.SCCACHE_CACHE_SECRET_KEY }}
       - uses: ./.github/steps/prepare-github
         name: Preparing Github Runners
         with:
           images: |
             nebulastream/nes-ci:${{ inputs.dev_image_tag }}
           docker_username: ${{ secrets.DOCKER_USER_NAME }}
-          docker_password: ${{ secrets.DOCKER_SECRET }}
+          docker_password: ${{ secrets.DOCKER_PULL_SECRET }}
       - name: Build coverage and export as lcov
         uses: ./.github/steps/run-in-container
         with:
           image_name: nebulastream/nes-ci:${{ inputs.dev_image_tag }}
           run: |
             cmake -DCODE_COVERAGE=ON -DENABLE_DOCKER_TESTS=ON -B build
+            # Start the sccache daemon before ninja launches its first wave of compiles.
+            # Without a running daemon every compile in that wave spawns its own server.
+            # Each of those servers checks the remote cache before it can see that another one already owns the port.
+            # The slowest of them overruns the startup wait of the client and fails the build.
+            sccache --start-server
             cmake --build build -j -- -k 0
             cmake --build build --target ccov-all-export
-      - uses: codecov/codecov-action@v7
-        with:
+      # The action does not retry a connection reset while it downloads the codecov CLI,
+      # so one dropped connection would otherwise fail the job after the whole coverage build.
+      - name: Upload coverage to Codecov
+        id: codecov
+        continue-on-error: true
+        uses: codecov/codecov-action@v7
+        with: &codecov-upload
           slug: nebulastream/nebulastream
           fail_ci_if_error: true
           files: build/ccov/coverage.lcov
@@ -66,3 +75,7 @@ jobs:
           override_branch: ${{ inputs.branch-name }}
           override_commit: ${{ inputs.head_sha }}
           report_type: coverage
+      - name: Retry the Codecov upload
+        if: steps.codecov.outcome == 'failure'
+        uses: codecov/codecov-action@v7
+        with: *codecov-upload

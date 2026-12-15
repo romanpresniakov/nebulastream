@@ -162,14 +162,15 @@ Verdict checkExplainRegexAssertions(const std::vector<ExplainRegexAssertion>& as
         {
             if (std::regex_search(actualOutput, std::regex(pattern)) != shouldMatch)
             {
-                return std::unexpected(Mismatch{fmt::format(
-                    "Explain Output Regex Assertion Failed (line {}, expected pattern \"{}\" {} match)\n"
-                    "----------------------\n"
-                    "Actual:\n{}",
-                    line + 1,
-                    pattern,
-                    shouldMatch ? "to" : "not to",
-                    actualOutput)});
+                return std::unexpected(
+                    Mismatch{fmt::format(
+                        "Explain Output Regex Assertion Failed (line {}, expected pattern \"{}\" {} match)\n"
+                        "----------------------\n"
+                        "Actual:\n{}",
+                        line + 1,
+                        pattern,
+                        shouldMatch ? "to" : "not to",
+                        actualOutput)});
             }
         }
         catch (const std::regex_error& exception)
@@ -202,7 +203,7 @@ std::vector<std::string> normalize(Lines&& lines)
 }
 
 /// Splits a printed plan into trimmed lines.
-std::vector<std::string> normalizedLinesOf(const std::string& output)
+std::vector<std::string> normalizeLinesOf(const std::string& output)
 {
     return normalize(
         output | std::views::split('\n')
@@ -215,16 +216,17 @@ Verdict reportFirstDifference(const std::vector<std::string>& expected, const st
     static constexpr std::string_view EndOfOutput = "<end of output>";
     const auto firstDifferingLine
         = static_cast<size_t>(std::ranges::distance(expected.begin(), std::ranges::mismatch(expected, actual).in1));
-    return std::unexpected(Mismatch{fmt::format(
-        "Explain Output Mismatch (first difference at line {}, expected \"{}\" but got \"{}\")\n"
-        "----------------------\n"
-        "Expected:\n{}\n\n"
-        "Actual:\n{}",
-        firstDifferingLine + 1,
-        firstDifferingLine < expected.size() ? std::string_view{expected.at(firstDifferingLine)} : EndOfOutput,
-        firstDifferingLine < actual.size() ? std::string_view{actual.at(firstDifferingLine)} : EndOfOutput,
-        fmt::join(expected, "\n"),
-        fmt::join(actual, "\n"))});
+    return std::unexpected(
+        Mismatch{fmt::format(
+            "Explain Output Mismatch (first difference at line {}, expected \"{}\" but got \"{}\")\n"
+            "----------------------\n"
+            "Expected:\n{}\n\n"
+            "Actual:\n{}",
+            firstDifferingLine + 1,
+            firstDifferingLine < expected.size() ? std::string_view{expected.at(firstDifferingLine)} : EndOfOutput,
+            firstDifferingLine < actual.size() ? std::string_view{actual.at(firstDifferingLine)} : EndOfOutput,
+            fmt::join(expected, "\n"),
+            fmt::join(actual, "\n"))});
 }
 
 }
@@ -237,7 +239,7 @@ bool hasExplainRegexTags(const std::vector<std::string>& expected)
 Verdict ExplainLinesCheck::check() const
 {
     const auto expectedLines = normalize(expected);
-    const auto actualLines = normalizedLinesOf(actual);
+    const auto actualLines = normalizeLinesOf(actual);
     if (expectedLines == actualLines)
     {
         return Success{};
@@ -252,7 +254,7 @@ Verdict ExplainRegexCheck::check() const
     {
         return std::unexpected(Mismatch{std::move(assertions).error()});
     }
-    return checkExplainRegexAssertions(assertions.value(), fmt::to_string(fmt::join(normalizedLinesOf(actual), "\n")));
+    return checkExplainRegexAssertions(assertions.value(), fmt::to_string(fmt::join(normalizeLinesOf(actual), "\n")));
 }
 
 }

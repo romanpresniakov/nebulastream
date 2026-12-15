@@ -19,20 +19,22 @@ Let's start with key terminology.
 
 ### Core Concepts Glossary
 
-| Term                 | Description                                                                                 | Usage                                                                            |
-|:---------------------|:--------------------------------------------------------------------------------------------|:---------------------------------------------------------------------------------|
-| **Stream**           | Unbounded sequence of data records (tuples).                                                | `FROM`, `INTO`                                                                   |
-| **Tuple**            | A single record or event in a stream, composed of one or more fields.                       | Internal                                                                         |
-| **Schema**           | Logical structure of a tuple, defining its fields and their data types.                     | [See Sources](#data-sources-logical-and-physical)                                |
-| **Field**            | Atomic unit of data within a tuple, defined by a name and a data type.                      | Internal                                                                         |
-| **Data Type**        | Specifies how to interpret a field's data and which operations are valid.                   | `INT8`, `UINT8`, `INT16`, `UINT16`, `INT32`, `UINT32`, `INT64`, `UINT64`, `FLOAT32`, `FLOAT64`, `CHAR`, `BOOLEAN`, `VARSIZED` |
-| **Source**           | Connector that **ingests** external data, creating a stream.                                | `FROM`, [See Sources](#data-sources-logical-and-physical)                        |
-| **Input Formatter**  | Decodes raw data from a source into internal tuple format.                                  | [See Input Formatters](#input-formatters)                                        |
-| **Operator**         | Transforms a stream of tuples (e.g., filtering, aggregating).                               | `SELECT`, `WHERE`, `GROUP BY`, `JOIN`, [See Operators](#operators)               |
-| **Function**         | Operation applied to one or more fields (or input functions) within an operator.            | `SUM`, `AVG`, `+`, `-`, `CONCAT`, [See Functions](#functions)                    |
-| **Window**           | Partition an unbounded stream into finite chunks for stateful operations like aggregations. | `WINDOW (TUMBLING\|SLIDING) (timestamp, [duration][unit])`                       |
-| **Output Formatter** | Encodes tuples into a specific format to prepare for a sink.                                | [See Output Formatters](#output-formatters)                                      |
-| **Sink**             | Connector that **exports** query results out of NebulaStream.                               | `INTO`, [See Sinks](#data-sinks-defining-the-output)                             |
+| Term                   | Description                                                                                 | Usage                                                                                                                         |
+|:-----------------------|:--------------------------------------------------------------------------------------------|:------------------------------------------------------------------------------------------------------------------------------|
+| **Stream**             | Unbounded sequence of data records (tuples).                                                | `FROM`, `INTO`                                                                                                                |
+| **Tuple**              | A single record or event in a stream, composed of one or more fields.                       | Internal                                                                                                                      |
+| **Schema**             | Logical structure of a tuple, defining its fields and their data types.                     | [See Sources](#data-sources-logical-and-physical)                                                                             |
+| **Field**              | Atomic unit of data within a tuple, defined by a name and a data type.                      | Internal                                                                                                                      |
+| **Data Type**          | Specifies how to interpret a field's data and which operations are valid.                   | `INT8`, `UINT8`, `INT16`, `UINT16`, `INT32`, `UINT32`, `INT64`, `UINT64`, `FLOAT32`, `FLOAT64`, `CHAR`, `BOOLEAN`, `VARSIZED` |
+| **Source**             | Connector that **ingests** external data, creating a stream.                                | `FROM`, [See Sources](#data-sources-logical-and-physical)                                                                     |
+| **Input Formatter**    | Decodes raw data from a source into internal tuple format.                                  | [See Input Formatters](#input-formatters)                                                                                     |
+| **Value Deserializer** | Deserializes textual values into their binary representation.                               | [See Value Deserializers](#value-deserializers)                                                                               |
+| **Operator**           | Transforms a stream of tuples (e.g., filtering, aggregating).                               | `SELECT`, `WHERE`, `GROUP BY`, `JOIN`, [See Operators](#operators)                                                            |
+| **Function**           | Operation applied to one or more fields (or input functions) within an operator.            | `SUM`, `AVG`, `+`, `-`, `CONCAT`, [See Functions](#functions)                                                                 |
+| **Window**             | Partition an unbounded stream into finite chunks for stateful operations like aggregations. | `WINDOW (TUMBLING\|SLIDING) (timestamp, [duration][unit])`                                                                    |
+| **Output Formatter**   | Encodes tuples into a specific format to prepare for a sink.                                | [See Output Formatters](#output-formatters)                                                                                   |
+| **Value Serializer**   | Serializes binary values into their textual representation.                                 | [See Value Serializers](#value-serializers)                                                                                   |
+| **Sink**               | Connector that **exports** query results out of NebulaStream.                               | `INTO`, [See Sinks](#data-sinks-defining-the-output)                                                                          |
 
 ---
 
@@ -67,10 +69,10 @@ sinks:
         type: FLOAT64
     type: File
     config:
-      output_format: CSV
       file_path: "<path>"
       append: false
     parser_config:
+      type: CSV
       quote_strings: false
 
 logical:
@@ -102,9 +104,8 @@ physical:
     source_config:
       socket_host: localhost
       socket_port: 50501
-      socket_buffer_size: 65536
       flush_interval_ms: 100
-      connect_timeout_seconds: 60
+      connect_timeout_ms: 60000
   - logical: lrb
     host: localhost:8080
     type: File
@@ -134,19 +135,18 @@ CREATE LOGICAL SOURCE lrb(
 
 CREATE PHYSICAL SOURCE FOR lrb TYPE TCP SET(
   'localhost:8080' AS "SOURCE"."HOST",
-  'localhost' as "SOURCE".SOCKET_HOST,
-  50501 as "SOURCE".SOCKET_PORT,
-  65536 as "SOURCE".SOCKET_BUFFER_SIZE,
-  100 as "SOURCE".FLUSH_INTERVAL_MS,
-  60 as "SOURCE".CONNECT_TIMEOUT_SECONDS,
+  'localhost' as TCP_SOURCE.SOCKET_HOST,
+  50501 as TCP_SOURCE.SOCKET_PORT,
+  100 as TCP_SOURCE.FLUSH_INTERVAL_MS,
+  60000 as TCP_SOURCE.CONNECT_TIMEOUT_MS,
   'CSV' as INPUT_FORMATTER."TYPE",
-  '\n' as INPUT_FORMATTER.TUPLE_DELIMITER,
-  ',' as INPUT_FORMATTER.FIELD_DELIMITER
+  '\n' as CSV_INPUT_FORMATTER.TUPLE_DELIMITER,
+  ',' as CSV_INPUT_FORMATTER.FIELD_DELIMITER
 );
 
 CREATE PHYSICAL SOURCE FOR lrb TYPE File SET(
   'localhost:8080' AS "SOURCE"."HOST",
-  'lrb.json' as "SOURCE".FILE_PATH,
+  'lrb.json' as FILE_SOURCE.FILE_PATH,
   'JSON' as INPUT_FORMATTER."TYPE"
 );
 
@@ -159,10 +159,10 @@ CREATE SINK csv_sink(
   avgSpeed FLOAT64
 ) TYPE File SET(
   'localhost:8080' AS "SINK"."HOST",
-  '<path>' as "SINK".FILE_PATH,
-  'CSV' as "SINK".OUTPUT_FORMAT,
-  FALSE as "SINK".APPEND,
-  FALSE as "OUTPUT_FORMATTER".QUOTE_STRINGS
+  '<path>' as FILE_SINK.FILE_PATH,
+  'CSV' as OUTPUT_FORMATTER."TYPE",
+  FALSE as FILE_SINK.APPEND,
+  FALSE as CSV_OUTPUT_FORMATTER.QUOTE_STRINGS
 );
 
 SELECT start, end, highway, direction, positionDiv5280, AVG(speed) AS avgSpeed
@@ -223,19 +223,18 @@ In our example, we define two physical sources that both feed the `lrb` logical 
 ```sql
 CREATE PHYSICAL SOURCE FOR lrb TYPE TCP SET(
   'localhost:8080' AS "SOURCE"."HOST",
-  'localhost' as "SOURCE".SOCKET_HOST,
-  50501 as "SOURCE".SOCKET_PORT,
-  65536 as "SOURCE".SOCKET_BUFFER_SIZE,
-  100 as "SOURCE".FLUSH_INTERVAL_MS,
-  60 as "SOURCE".CONNECT_TIMEOUT_SECONDS,
+  'localhost' as TCP_SOURCE.SOCKET_HOST,
+  50501 as TCP_SOURCE.SOCKET_PORT,
+  100 as TCP_SOURCE.FLUSH_INTERVAL_MS,
+  60000 as TCP_SOURCE.CONNECT_TIMEOUT_MS,
   'CSV' as INPUT_FORMATTER."TYPE",
-  '\n' as INPUT_FORMATTER.TUPLE_DELIMITER,
-  ',' as INPUT_FORMATTER.FIELD_DELIMITER
+  '\n' as CSV_INPUT_FORMATTER.TUPLE_DELIMITER,
+  ',' as CSV_INPUT_FORMATTER.FIELD_DELIMITER
 );
 
 CREATE PHYSICAL SOURCE FOR lrb TYPE File SET(
   'localhost:8080' AS "SOURCE"."HOST",
-  'lrb.json' as "SOURCE".FILE_PATH,
+  'lrb.json' as FILE_SOURCE.FILE_PATH,
   'JSON' as INPUT_FORMATTER."TYPE"
 );
 ```
@@ -252,8 +251,9 @@ creationTS,vehicle,speed,highway,lane,direction,position
 ```
 
 Each physical source requires configuration for:
-- The specific connector (e.g., file path or TCP socket details) via `SOURCE.*` parameters.
-- The data's input format (e.g., `CSV` or `JSON`) and delimiters via `INPUT_FORMATTER.*` parameters.
+- General source settings, such as the worker host, via `SOURCE.*` parameters.
+- Connector-specific settings via qualifiers such as `FILE_SOURCE.*` or `TCP_SOURCE.*`.
+- The data's input format (e.g., `CSV` or `JSON`) via `INPUT_FORMATTER."TYPE"`, with formatter-specific options such as delimiters under `CSV_INPUT_FORMATTER.*`.
 
 The query itself remains completely decoupled from these physical details.
 You can add, remove, or change physical sources without touching the query logic.
@@ -275,9 +275,9 @@ CREATE SINK csv_sink(
   avgSpeed FLOAT64
 ) TYPE File SET(
   'localhost:8080' AS "SINK"."HOST",
-  '<path>' as "SINK".FILE_PATH,
-  'CSV' as "SINK".OUTPUT_FORMAT,
-  FALSE as "SINK".APPEND
+  '<path>' as FILE_SINK.FILE_PATH,
+  'CSV' as OUTPUT_FORMATTER."TYPE",
+  FALSE as FILE_SINK.APPEND
 );
 ```
 The sink name (`csv_sink`) must match the name used in the query's `INTO` clause.
@@ -287,14 +287,17 @@ Available sink types include:
 - `Print`: Writes results to standard output (stdout).
 - `Void` — Sink Void documentation coming soon.
 - `MQTT` — Sink MQTT documentation coming soon.
+- `Kafka` — Sink Kafka documentation coming soon.
 
 The `SET` clause specifies the output details.
 For a `File` sink, this includes the file path and the data format for the output.
 
 The `HOST` configuration parameter specifies the worker node, identified by its gRPC address, which hosts the physical source/sink.
 
-- The sink itself can be configured via `SINK.*` parameters.
-- The output formatter can be configured via `OUTPUT_FORMATTER.*` parameters.
+- General sink settings, such as the worker host, can be configured via `SINK.*` parameters; sink-specific options use qualifiers such as `FILE_SINK.*`.
+- Every sink must select the format of its result tuples via `OUTPUT_FORMATTER."TYPE"`, with formatter-specific options under qualifiers such as `CSV_OUTPUT_FORMATTER.*`.
+  Use `NATIVE` for a sink that does not write the tuples, such as `Void`.
+- An option may omit its qualifier if its name is unambiguous, except for the formatter type (`INPUT_FORMATTER."TYPE"` / `OUTPUT_FORMATTER."TYPE"`), which must always be qualified.
 ---
 ## Input Formatters
 Tuples can arrive in a variety of formats.
@@ -303,12 +306,13 @@ We distinguish two broad categories:
 - Binary formats (Avro, Parquet, Protobuf, etc.)
 
 Input formatters convert byte streams from source connectors into the native in-memory representation used by query-compiled operators.
-The format is specified via `INPUT_FORMATTER.*` parameters in each physical source:
+The format is selected via `INPUT_FORMATTER."TYPE"` in each physical source.
+Formatter-specific options use qualifiers such as `CSV_INPUT_FORMATTER.*`:
 ```sql
 CREATE PHYSICAL SOURCE FOR source_name TYPE TCP SET(
   'CSV' as INPUT_FORMATTER."TYPE",
-  '\n' as INPUT_FORMATTER.TUPLE_DELIMITER,
-  ',' as INPUT_FORMATTER.FIELD_DELIMITER,
+  '\n' as CSV_INPUT_FORMATTER.TUPLE_DELIMITER,
+  ',' as CSV_INPUT_FORMATTER.FIELD_DELIMITER,
   ...
 );
 ```
@@ -316,9 +320,34 @@ CREATE PHYSICAL SOURCE FOR source_name TYPE TCP SET(
 Currently, NebulaStream supports CSV and JSON input formats.
 
 ---
+## Value Deserializers
+Value Deserializers convert textual values that arrive with the incoming records into binary values.
+Thus, they are part of the input-formatting routine and handle the deserialization of the actual values, which were located by the
+input formatter.
+The data type of a field determines its default deserializer type, which the user may override per field. For each deserializer type,
+a separate deserializer for nullable fields is implemented.
+
+The system comes with the `(Nullable)Default<Typename>ValueDeserializer` implementations for every data type, which use `std::from_chars`.
+Value Deserializers can be configured with the flags `quoted` and `hasTrailingSpaces`, which need to be set by the `RawBufferIndex` during the construction of the Value Deserializer.
+
+Further Value Deserializer implementations, for example using third party parser libraries, may be added as plugin.
+Note, that each new deserializer implementations requires a separate "Nullable" variant.
+
+The used Value Deserializer implementation of a specific field can be adjusted with the `VALUE_DESERIALIZERS` parameter of the input formatter by providing a comma-separated list of <Field-Name>:<Deserializer-Key> entries.
+Fields that the user did not configure keep the default deserializer of their data type.
+Configuring the deserializer per field (instead of per data type) allows two fields of the same data type to arrive in different external representations, for example one timestamp in Unix seconds and another one in Unix milliseconds:
+```sql
+CREATE PHYSICAL SOURCE FOR source_name TYPE TCP SET(
+'CSV' as INPUT_FORMATTER."TYPE",
+'event_time:RFC3339ToEpochMilliseconds,ingest_time:UnixMilliseconds' as CSV_INPUT_FORMATTER.VALUE_DESERIALIZERS,
+...
+);
+```
+---
 ## Output Formatters
 The output formatter component converts records with values in our native in-memory format into the desired output format of a sink.
-They are employed by sinks that utilize the `OUTPUT_FORMAT` parameter to configure the format of the result tuples.
+Every sink must select the format of its result tuples via `OUTPUT_FORMATTER."TYPE"`.
+Use `NATIVE` for a sink that does not write the tuples, such as `Void`.
 
 Out-of-the-box available output formats are:
 - CSV
@@ -326,11 +355,11 @@ Out-of-the-box available output formats are:
 
 Some output formats may be configurable via parameters. For instance, the bool parameter `QUOTE_STRINGS` controls how the CSVOutputFormatter
 represents strings.
-All required parameters can be specified via `OUTPUT_FORMATTER.*` in each sink.
+Formatter-specific parameters use namespaces such as `CSV_OUTPUT_FORMATTER.*` in each sink:
 ```sql
 CREATE SINK sink_name TYPE FILE SET(
-       'CSV' as "SINK".OUTPUT_FORMAT,
-       TRUE as "OUTPUT_FORMATTER".QUOTE_STRINGS,
+       'CSV' as OUTPUT_FORMATTER."TYPE",
+       TRUE as CSV_OUTPUT_FORMATTER.QUOTE_STRINGS,
        ...
 );
 ```
@@ -352,6 +381,28 @@ SELECT "status" AS field_value, 'status' AS literal_value FROM stream INTO sink;
 
 Here, `"status"` refers to a field named `status`, whereas `'status'` is the literal string `status`.
 
+---
+## Value Serializers
+Value Serializers convert binary values into their textual representations within textual formats like CSV or JSON.
+Thus, they are part of the output-formatting routine and handle the serialization of the actual values while the output formatter handles the remaining symbols like delimiting characters.
+Unlike the Value Deserializers, Value Serializers do not need to differentiate between nullable and non-nullable fields, as null-values will be detected and written by the output formatter.
+
+The system comes with the `Default<Typename>ValueSerializer` implementations, as well as JSONCHARValueSerializer and JSONVARSIZEDValueSerializer for json-escaped strings and chars.
+The default implementations use `std::to_string` for int - string conversions and `fmt::format`, which utilizes the Dragonbox algorithm, for float - string conversions.
+Value Serializers can currently be configured with the `quoted` flag, which needs to be set by the output formatter that calls the Value Serializer.
+
+Further Value Serializer implementations, for example using third party parser libraries, may be added as plugin.
+
+The used Value Serializer implementation of a specific field can be adjusted with the `VALUE_SERIALIZERS` parameter of the output formatter by providing a comma-separated list of <Field-Name>:<Serializer-Key> entries.
+Fields that the user did not configure keep the default serializer of their data type.
+Configuring the serializer per field (instead of per data type) allows two fields of the same data type to leave the system in different external representations:
+```sql
+CREATE SINK sink_name TYPE FILE SET(
+       'CSV' as OUTPUT_FORMATTER."TYPE",
+       'event_time:EpochMillisecondsToRFC3339,ingest_time:UnixMilliseconds' as CSV_OUTPUT_FORMATTER.VALUE_SERIALIZERS,
+       ...
+);
+```
 ---
 ## Data Types
 In NebulaStream, each field is associated with exactly one data type.

@@ -16,31 +16,141 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <initializer_list>
 #include <iostream>
+#include <optional>
 #include <ranges>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#include <Config/Config.hpp>
-#include <Configurations/Util.hpp>
-#include <Discovery/TestDiscovery.hpp>
-#include <Identifiers/Identifiers.hpp>
-#include <Identifiers/NESStrongTypeYaml.hpp> ///NOLINT(misc-include-cleaner)
-#include <Util/Logger/LogLevel.hpp>
-#include <Util/Logger/Logger.hpp>
+
 #include <argparse/argparse.hpp>
 #include <fmt/format.h>
 #include <yaml-cpp/node/node.h>
 #include <yaml-cpp/node/parse.h>
+
+#include <Config/Config.hpp>
+#include <Config/Topology.hpp>
+#include <Configurations/ConfigField.hpp>
+#include <Configurations/ConfigLiteral.hpp>
+#include <Configurations/ConfigParsing.hpp>
+#include <Configurations/ConfigResolution.hpp>
+#include <Discovery/TestDiscovery.hpp>
+#include <Identifiers/Identifiers.hpp>
+#include <Identifiers/NESStrongTypeYaml.hpp> ///NOLINT(misc-include-cleaner)
+#include <Schema/Schema.hpp>
+#include <Schema/SchemaFwd.hpp>
+#include <Util/Logger/LogLevel.hpp>
+#include <Util/Logger/Logger.hpp>
+#include <Util/Strings.hpp>
+#include <fmt/ranges.h>
+#include <ErrorHandling.hpp>
 #include <QueryOptimizerConfiguration.hpp>
 #include <SingleNodeWorkerConfiguration.hpp>
-#include <WorkerConfig.hpp>
+
+/// Readers for the topology file, used through `as<NES::ClusterConfiguration>()`.
+/// They throw instead of returning false, because the conversion error of yaml-cpp does not contain the key.
+/// NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access) a missing key gives an undefined node
+namespace YAML
+{
+namespace
+{
+void requireMapWithKeys(const Node& node, const std::string_view what, const std::initializer_list<std::string_view> knownKeys)
+{
+    if (not node.IsMap())
+    {
+        throw NES::InvalidConfigParameter("{} must be a map", what);
+    }
+    for (const auto& entry : node)
+    {
+        if (const auto key = entry.first.as<std::string>(); std::ranges::find(knownKeys, key) == knownKeys.end())
+        {
+            throw NES::InvalidConfigParameter("{} has the unknown key '{}', known keys: {}", what, key, fmt::join(knownKeys, ", "));
+        }
+    }
+}
+
+template <typename T>
+T readRequired(const Node& node, const std::string& key, const std::string_view what)
+{
+    if (not node[key].IsDefined() or node[key].IsNull())
+    {
+        throw NES::InvalidConfigParameter("{} must set '{}'", what, key);
+    }
+    return node[key].as<T>();
+}
+
+template <typename T>
+std::optional<T> readOptional(const Node& node, const std::string& key)
+{
+    return node[key].IsDefined() and not node[key].IsNull() ? std::optional{node[key].as<T>()} : std::nullopt;
+}
+
+void requireDeclared(const std::vector<NES::Host>& hosts, const std::vector<NES::TopologyWorker>& workers, const std::string_view what)
+{
+    for (const auto& host : hosts)
+    {
+        if (not std::ranges::contains(workers, host, &NES::TopologyWorker::host))
+        {
+            throw NES::InvalidConfigParameter("{} contains '{}', which is not one of the workers", what, host);
+        }
+    }
+}
+
+NES::TopologyWorker readWorker(const Node& node)
+{
+    requireMapWithKeys(node, "a worker", {"host", "data_address", "max_operators", "downstream", "config"});
+    return NES::TopologyWorker{
+        .host = readRequired<NES::Host>(node, "host", "a worker"),
+        .dataAddress = readRequired<std::string>(node, "data_address", "a worker"),
+        .maxOperators = readOptional<uint64_t>(node, "max_operators"),
+        .downstream = readOptional<std::vector<NES::Host>>(node, "downstream").value_or(std::vector<NES::Host>{}),
+        .config = node["config"].IsDefined() and not node["config"].IsNull() ? NES::flattenYAMLConfig(node["config"])
+                                                                             : NES::Schema<NES::LiteralConfigValue, NES::Ordered>{}};
+}
+}
+
+template <>
+struct convert<NES::ClusterConfiguration>
+{
+    static bool decode(const Node& node, NES::ClusterConfiguration& cluster)
+    {
+        requireMapWithKeys(node, "a topology", {"workers", "allow_source_placement", "allow_sink_placement"});
+        if (not node["workers"].IsSequence())
+        {
+            throw NES::InvalidConfigParameter("a topology must set 'workers' to a list");
+        }
+        for (const auto& worker : node["workers"])
+        {
+            cluster.workers.push_back(readWorker(worker));
+        }
+        cluster.allowSourcePlacement = readRequired<std::vector<NES::Host>>(node, "allow_source_placement", "a topology");
+        cluster.allowSinkPlacement = readRequired<std::vector<NES::Host>>(node, "allow_sink_placement", "a topology");
+        if (cluster.workers.empty() or cluster.allowSourcePlacement.empty() or cluster.allowSinkPlacement.empty())
+        {
+            throw NES::InvalidConfigParameter(
+                "workers, allow_source_placement and allow_sink_placement must each list at least one worker");
+        }
+        requireDeclared(cluster.allowSourcePlacement, cluster.workers, "allow_source_placement");
+        requireDeclared(cluster.allowSinkPlacement, cluster.workers, "allow_sink_placement");
+        for (const auto& worker : cluster.workers)
+        {
+            requireDeclared(worker.downstream, cluster.workers, fmt::format("the downstream list of '{}'", worker.host));
+        }
+        return true;
+    }
+};
+}
+
+/// NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
 
 namespace
 {
@@ -70,9 +180,10 @@ void configureArgumentParser(ArgumentParser& program)
     const auto defaultDisableConfigPath = std::string{TEST_CONFIGURATION_DIR} + "/systest-disable.yaml";
 
     program.add_argument("-t", "--testLocations")
-        .help("directly specified test files, directories, or multiple locations to discover test files in. "
-              "If a directory is given, all .test files are discovered recursively. "
-              "Use 'path/to/testfile:testnumber' to run a specific test by testnumber within a file. Default: " TEST_DISCOVER_DIR)
+        .help(
+            "directly specified test files, directories, or multiple locations to discover test files in. "
+            "If a directory is given, all .test files are discovered recursively. "
+            "Use 'path/to/testfile:testnumber' to run a specific test by testnumber within a file. Default: " TEST_DISCOVER_DIR)
         .nargs(argparse::nargs_pattern::any);
     program.add_argument("-g", "--groups").help("run specific test groups").nargs(argparse::nargs_pattern::at_least_one);
     program.add_argument("-e", "--exclude-groups")
@@ -87,20 +198,36 @@ void configureArgumentParser(ArgumentParser& program)
     program.add_argument("--log-path").help("set the logging path");
     program.add_argument("-d", "--debug").flag().help("dump the query plan and enable debug logging");
     program.add_argument("--data").help("path to the directory where input CSV files are stored");
+    program.add_argument("--testRoot")
+        .help(
+            "the directory that test names, and the names of their sources and sinks, are relative to; without -t, tests are "
+            "discovered in it. Default: " TEST_DISCOVER_DIR);
     program.add_argument("-w", "--workerConfig").help("load worker config file (.yaml)");
     program.add_argument("-q", "--queryCompilerConfig").help("load query compiler config file (.yaml)");
     program.add_argument("--workingDir")
-        .help("change the working directory. This directory contains source and result files. Default: " PATH_TO_BINARY_DIR
-              "/nes-systests/");
+        .help(
+            "change the working directory. This directory contains source and result files. Default: " PATH_TO_BINARY_DIR "/nes-systests/");
     program.add_argument("-r", "--remote").flag().help("use the remote grpc backend");
     program.add_argument("-c", "--clusterConfig").nargs(1).help("path to the cluster topology file");
     program.add_argument("--shuffle").flag().help("run queries in random order");
+    program.add_argument("--shuffle-seed")
+        .help("the seed the test file order is shuffled with, so a shuffled run repeats that order. Implies --shuffle")
+        .scan<'i', int>();
     program.add_argument("-n", "--numberConcurrentQueries")
         .help("number of concurrent queries. Default: 6")
         .default_value(6)
         .scan<'i', int>();
     program.add_argument("--sequential").flag().help("force sequential query execution. Equivalent to `-n 1`");
+    program.add_argument("--query-timeout")
+        .help("fail a query that has not reached a terminal state after this many seconds. 0 waits forever. Default: 300")
+        .scan<'i', int>();
     program.add_argument("--endless").flag().help("continuously issue queries to the worker");
+    program.add_argument("--endless-rounds")
+        .help("how many times --endless repeats the queries. Implies --endless. Unlimited by default")
+        .scan<'i', int>();
+    program.add_argument("--endless-seconds")
+        .help("how long --endless keeps issuing queries, in seconds. Implies --endless. Unlimited by default")
+        .scan<'i', int>();
     program.add_argument("--optimizer")
         .default_value<std::vector<std::string>>({})
         .append()
@@ -113,7 +240,9 @@ void configureArgumentParser(ArgumentParser& program)
         .help("Benchmark (time) all specified queries and store results into 'BenchmarkResults.json' in the result directory")
         .default_value(false)
         .implicit_value(true);
-    program.add_argument("--show-query-performance").flag().help("print per-query performance timing in the console output");
+    program.add_argument("--benchmark-rounds")
+        .help("how many times -b repeats the queries, keeping each query's best time. Default: 1")
+        .scan<'i', int>();
 }
 
 void loadDisableConfig(const ArgumentParser& program, NES::SystestConfiguration& config)
@@ -137,12 +266,19 @@ void loadDisableConfig(const ArgumentParser& program, NES::SystestConfiguration&
     try
     {
         const YAML::Node disableConfig = YAML::LoadFile(disableConfigFilePath);
+        /// YAML key lookup returns an undefined node for missing optional properties.
+        /// NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
         config.excludeGroupsConfiguredInDisableConfig
             = disableConfig["exclude_groups"].IsDefined() && disableConfig["exclude_groups"].IsSequence();
-        config.overwriteConfigWithYAMLFileInput(disableConfigFilePath);
-        config.globalExcludedGroups = config.excludeGroups.getValues()
-            | std::views::transform([](const auto& value) { return value.getValue(); }) | std::ranges::to<std::vector<std::string>>();
-        config.excludeGroups.clear();
+        if (config.excludeGroupsConfiguredInDisableConfig)
+        {
+            config.globalExcludedGroups = disableConfig["exclude_groups"].as<std::vector<std::string>>();
+        }
+        if (disableConfig["disabled_test_files"].IsDefined() && disableConfig["disabled_test_files"].IsSequence())
+        {
+            config.disabledTestFiles = disableConfig["disabled_test_files"].as<std::vector<std::string>>();
+        }
+        /// NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
     }
     catch (const std::exception& err)
     {
@@ -159,6 +295,11 @@ void applyBenchmarkMode(const ArgumentParser& program, NES::SystestConfiguration
     }
 
     config.benchmark = true;
+    if (program.is_used("--benchmark-rounds"))
+    {
+        config.benchmarkRounds = program.get<int>("--benchmark-rounds");
+    }
+
     /// A measuring run is limited to one query at a time, so -b and -n above 1 contradict each other.
     if ((program.is_used("-n") || program.is_used("--numberConcurrentQueries")) && program.get<int>("--numberConcurrentQueries") > 1)
     {
@@ -184,6 +325,16 @@ void applyDebugMode(const ArgumentParser& program)
 
 void applyInputLocations(const ArgumentParser& program, NES::SystestConfiguration& config)
 {
+    if (program.is_used("--testRoot"))
+    {
+        config.testDiscoverRoot = program.get<std::string>("--testRoot");
+        if (not std::filesystem::is_directory(config.testDiscoverRoot))
+        {
+            std::cerr << "Configured test root is not a directory: " << config.testDiscoverRoot << '\n';
+            std::exit(EXIT_FAILURE); ///NOLINT(concurrency-mt-unsafe)
+        }
+    }
+
     if (program.is_used("--data"))
     {
         config.testDataDir = program.get<std::string>("--data");
@@ -213,12 +364,12 @@ void addTestQueryNumbers(NES::SystestConfiguration& config, const std::string& t
             const int end = std::stoi(item.substr(dashPos + 1));
             for (int i = start; i <= end; ++i)
             {
-                config.testQueryNumbers.add(i);
+                config.testQueryNumbers.push_back(i);
             }
             continue;
         }
 
-        config.testQueryNumbers.add(std::stoi(item));
+        config.testQueryNumbers.push_back(std::stoi(item));
     }
 }
 
@@ -308,15 +459,14 @@ void applyTestLocations(const ArgumentParser& program, NES::SystestConfiguration
     /// resolves a name that is ambiguous under it.
     for (const auto& directory : directories)
     {
-        config.testDiscoverDirs.add(directory.string());
+        config.testDiscoverDirs.push_back(directory.string());
     }
 
-    auto searchDirs = config.testDiscoverDirs.getValues()
-        | std::views::transform([](const auto& option) { return std::filesystem::path{option.getValue()}; })
+    auto searchDirs = config.testDiscoverDirs | std::views::transform([](const auto& option) { return std::filesystem::path{option}; })
         | std::ranges::to<std::vector<std::filesystem::path>>();
     if (searchDirs.empty())
     {
-        searchDirs.emplace_back(config.testDiscoverRoot.getValue());
+        searchDirs.emplace_back(config.testDiscoverRoot);
     }
 
     for (const auto& [testFilePath, testNumbers] : files)
@@ -347,7 +497,7 @@ void addSequenceOptionValues(
 
     for (const auto& value : program.get<std::vector<std::string>>(argumentName))
     {
-        option.add(value);
+        option.push_back(value);
     }
 }
 
@@ -363,6 +513,12 @@ void applyGroupSelection(const ArgumentParser& program, NES::SystestConfiguratio
 
 void applyExecutionOptions(const ArgumentParser& program, NES::SystestConfiguration& config)
 {
+    if (program.is_used("--shuffle-seed"))
+    {
+        config.shuffleSeed = program.get<int>("--shuffle-seed");
+        config.randomQueryOrder = true;
+    }
+
     if (program.is_used("--shuffle"))
     {
         config.randomQueryOrder = true;
@@ -370,41 +526,18 @@ void applyExecutionOptions(const ArgumentParser& program, NES::SystestConfigurat
 
     config.remoteWorker = program.get<bool>("--remote");
 
+    /// Without --clusterConfig the run loads the default topology, so every run has one.
     try
     {
         if (program.is_used("--clusterConfig"))
         {
             config.clusterConfigPath = program.get<std::string>("--clusterConfig");
         }
-        auto clusterConfigYAML = YAML::LoadFile(config.clusterConfigPath.getValue());
-        NES::SystestClusterConfiguration clusterConfig;
-        clusterConfig.allowSinkPlacement = clusterConfigYAML["allow_sink_placement"].as<std::vector<NES::Host>>();
-        clusterConfig.allowSourcePlacement = clusterConfigYAML["allow_source_placement"].as<std::vector<NES::Host>>();
-        for (const auto& worker : clusterConfigYAML["workers"])
-        {
-            NES::SingleNodeWorkerConfiguration config;
-            /// Check if worker has config key
-            if (worker["config"].IsDefined() && !worker["config"].IsNull())
-            {
-                config.overwriteConfigWithYAMLNode(worker["config"]);
-            }
-
-            clusterConfig.workers.push_back(NES::WorkerConfig{
-                .host = worker["host"].as<NES::Host>(),
-                .dataAddress = worker["data_address"].as<std::string>(),
-                .maxOperators = worker["max_operators"].IsDefined()
-                    ? NES::Capacity(NES::CapacityKind::Limited{worker["max_operators"].as<size_t>()})
-                    : NES::Capacity(NES::CapacityKind::Unlimited{}),
-                .downstream
-                = worker["downstream"].IsDefined() ? worker["downstream"].as<std::vector<NES::Host>>() : std::vector<NES::Host>{},
-                .config = config,
-            });
-        }
-        config.clusterConfig = clusterConfig;
+        config.clusterConfig = YAML::LoadFile(config.clusterConfigPath).as<NES::ClusterConfiguration>();
     }
-    catch (std::exception& e)
+    catch (const std::exception& e)
     {
-        std::cerr << "Error loading cluster config: " << e.what() << '\n';
+        std::cerr << "Error loading cluster config '" << config.clusterConfigPath << "': " << e.what() << '\n';
         std::exit(EXIT_FAILURE); ///NOLINT(concurrency-mt-unsafe)
     }
 
@@ -418,36 +551,46 @@ void applyExecutionOptions(const ArgumentParser& program, NES::SystestConfigurat
         config.numberConcurrentQueries = 1;
     }
 
-    if (program.is_used("--show-query-performance"))
+    if (program.is_used("--query-timeout"))
     {
-        config.showQueryPerformance = true;
+        config.queryTimeoutSeconds = program.get<int>("--query-timeout");
     }
 
     if (program.is_used("--endless"))
     {
         config.endlessMode = true;
     }
+
+    if (program.is_used("--endless-rounds"))
+    {
+        config.endlessRounds = program.get<int>("--endless-rounds");
+        config.endlessMode = true;
+    }
+
+    if (program.is_used("--endless-seconds"))
+    {
+        config.endlessSeconds = program.get<int>("--endless-seconds");
+        config.endlessMode = true;
+    }
 }
 
-void setValidatedConfigFile(
-    const ArgumentParser& program, const std::string& argumentName, decltype(NES::SystestConfiguration::workerConfig)& option)
+void setValidatedConfigFile(const ArgumentParser& program, const std::string& argumentName, std::string& configFilePath)
 {
     if (not program.is_used(argumentName))
     {
         return;
     }
 
-    option = program.get<std::string>(argumentName);
-    if (not std::filesystem::is_regular_file(option.getValue()))
+    configFilePath = program.get<std::string>(argumentName);
+    if (not std::filesystem::is_regular_file(configFilePath))
     {
-        std::cerr << option.getValue() << " is not a file.\n";
+        std::cerr << configFilePath << " is not a file.\n";
         std::exit(EXIT_FAILURE); ///NOLINT(concurrency-mt-unsafe)
     }
 }
 
 void applyConfigurationFiles(const ArgumentParser& program, NES::SystestConfiguration& config)
 {
-    setValidatedConfigFile(program, "-w", config.workerConfig);
     setValidatedConfigFile(program, "-q", config.queryCompilerConfig);
 }
 
@@ -457,23 +600,19 @@ void applyOptimizerConfiguration(const ArgumentParser& program, NES::SystestConf
     {
         return;
     }
-
-    std::unordered_map<std::string, std::string> optimizerRawConfig;
-    for (const auto& optimizerConfigString : program.get<std::vector<std::string>>("--optimizer"))
+    std::vector<std::string> arguments;
+    for (const auto& value : program.get<std::vector<std::string>>("--optimizer"))
     {
-        if (auto pos = optimizerConfigString.find('='); pos != std::string::npos)
-        {
-            optimizerRawConfig[optimizerConfigString.substr(0, pos)] = optimizerConfigString.substr(pos + 1);
-            continue;
-        }
-
-        std::cerr << "Invalid --optimizer argument. Requires argument like 'CONFIG=VALUE' but got '" << optimizerConfigString << "'\n";
-        std::exit(EXIT_FAILURE); ///NOLINT(concurrency-mt-unsafe)
+        arguments.push_back("--optimizer." + value);
     }
-
-    NES::QueryOptimizerConfiguration queryOptimizerConfig;
-    queryOptimizerConfig.overwriteConfigWithCommandLineInput(optimizerRawConfig);
-    config.queryOptimizerConfig = queryOptimizerConfig;
+    auto merged = NES::mergeConfigLayers(
+        {{.name = "optimizer arguments", .literals = NES::parseCommandLineConfig(arguments)},
+         {.name = "command line", .literals = config.workerOptimizerConfigLiterals}});
+    if (!merged.overwrites.empty())
+    {
+        throw NES::InvalidConfigParameter("Optimizer options must be specified only once");
+    }
+    config.workerOptimizerConfigLiterals = std::move(merged.literals);
 }
 
 void applySingleNodeWorkerConfiguration(const ArgumentParser& program, NES::SystestConfiguration& config)
@@ -483,17 +622,49 @@ void applySingleNodeWorkerConfiguration(const ArgumentParser& program, NES::Syst
         return;
     }
 
-    auto confVec = program.get<std::vector<std::string>>("--");
-    const int workerArgc = static_cast<int>(confVec.size()) + 1;
-    std::vector<const char*> workerArgv;
-    workerArgv.reserve(workerArgc + 1);
-    workerArgv.push_back("systest");
-    for (auto& arg : confVec)
-    {
-        workerArgv.push_back(arg.c_str());
-    }
+    config.workerOptimizerConfigLiterals = NES::parseCommandLineConfig(program.get<std::vector<std::string>>("--"));
+}
 
-    config.singleNodeWorkerConfig = NES::loadConfiguration<NES::SingleNodeWorkerConfiguration>(workerArgc, workerArgv.data());
+void applyWorkerConfigFile(const ArgumentParser& program, NES::SystestConfiguration& config)
+{
+    if (not program.is_used("-w"))
+    {
+        return;
+    }
+    try
+    {
+        auto merged = NES::mergeConfigLayers(
+            {NES::ConfigLayer{
+                 .name = "config file", .literals = NES::flattenYAMLConfig(std::filesystem::path{program.get<std::string>("-w")})},
+             NES::ConfigLayer{.name = "command line", .literals = std::move(config.workerOptimizerConfigLiterals)}});
+        if (!merged.overwrites.empty())
+        {
+            throw NES::InvalidConfigParameter(
+                "The config file and the command line options must not both set the same option, but both set: {}",
+                fmt::join(
+                    merged.overwrites
+                        | std::views::transform([](const auto& overwrite) { return NES::toLowerCase(fmt::format("{}", overwrite.name)); }),
+                    ", "));
+        }
+        config.workerOptimizerConfigLiterals = std::move(merged.literals);
+    }
+    catch (const NES::Exception& e)
+    {
+        std::cerr << e.what() << '\n';
+        std::exit(EXIT_FAILURE); ///NOLINT(concurrency-mt-unsafe)
+    }
+}
+
+void validateWorkerOptimizerConfig(const NES::SystestConfiguration& config)
+{
+    const auto declaredConfig = NES::createConfigSchema(
+        NES::SingleNodeWorkerConfiguration::getConfigSchema(), NES::QueryOptimizerConfiguration::getConfigSchema());
+    if (const auto resolved = NES::toExpected(NES::resolveConfigFullyQualified(config.workerOptimizerConfigLiterals, declaredConfig));
+        not resolved.has_value())
+    {
+        std::cerr << "Invalid worker/optimizer configuration arguments: " << fmt::format("{}", resolved.error()) << '\n';
+        std::exit(EXIT_FAILURE); ///NOLINT(concurrency-mt-unsafe)
+    }
 }
 
 void handleMetaCommands(const ArgumentParser& program, const NES::SystestConfiguration& config)
@@ -531,8 +702,10 @@ SystestConfiguration parseConfig(const int argc, const char** argv)
     applyGroupSelection(program, config);
     applyExecutionOptions(program, config);
     applyConfigurationFiles(program, config);
-    applyOptimizerConfiguration(program, config);
     applySingleNodeWorkerConfiguration(program, config);
+    applyOptimizerConfiguration(program, config);
+    applyWorkerConfigFile(program, config);
+    validateWorkerOptimizerConfig(config);
     handleMetaCommands(program, config);
     return config;
 }

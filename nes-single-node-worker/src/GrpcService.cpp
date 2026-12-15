@@ -21,6 +21,7 @@
 #include <utility>
 #include <Identifiers/Identifiers.hpp>
 #include <Plans/LogicalPlan.hpp>
+#include <QueryStatus.hpp>
 
 #include <Serialization/QueryPlanSerializationUtil.hpp>
 #include <cpptrace/basic.hpp>
@@ -88,7 +89,8 @@ grpc::Status handleError(const Exception& exception, grpc::ServerContext* contex
     context->AddTrailingMetadata("code", std::to_string(exception.code()));
     context->AddTrailingMetadata("what", truncateForGrpcMetadata(exception.what()));
     context->AddTrailingMetadata("trace", truncateForGrpcMetadata(formatStacktrace(exception.trace(), false)));
-    return {grpc::INTERNAL, truncateForGrpcMetadata(exception.what())};
+    const auto status = exception.code() == ErrorCode::QueryAlreadyRegistered ? grpc::ALREADY_EXISTS : grpc::INTERNAL;
+    return {status, truncateForGrpcMetadata(exception.what())};
 }
 
 grpc::Status handleError(grpc::ServerContext* context)
@@ -125,10 +127,10 @@ grpc::Status tryWithDefaultHandling(const std::function<grpc::Status()>& f, grpc
 
 grpc::Status GRPCServer::StartQuery(grpc::ServerContext* context, const StartQueryRequest* request, StartQueryReply* response)
 {
-    auto queryPlan = QueryPlanSerializationUtil::deserializeQueryPlan(request->queryplan());
     return tryWithDefaultHandling(
         [&]
         {
+            auto queryPlan = QueryPlanSerializationUtil::deserializeQueryPlan(request->queryplan());
             auto result = delegate.startQuery(std::move(queryPlan));
             if (result.has_value())
             {
@@ -142,15 +144,22 @@ grpc::Status GRPCServer::StartQuery(grpc::ServerContext* context, const StartQue
 
 grpc::Status GRPCServer::StopQuery(grpc::ServerContext* context, const StopQueryRequest* request, google::protobuf::Empty*)
 {
-    const auto queryId = QueryPlanSerializationUtil::deserializeQueryId(request->queryid());
     return tryWithDefaultHandling(
         [&]
         {
+            const auto queryId = QueryPlanSerializationUtil::deserializeQueryId(request->queryid());
             getValueOrThrow(delegate.stopQuery(queryId));
             return grpc::Status::OK;
         },
         context);
 }
+
+/// The reply holds the state as the proto enum, and the cast below relies on both enums having the same numbering.
+static_assert(static_cast<int>(QueryStatus::Registered) == static_cast<int>(::QueryState::Registered));
+static_assert(static_cast<int>(QueryStatus::Started) == static_cast<int>(::QueryState::Started));
+static_assert(static_cast<int>(QueryStatus::Running) == static_cast<int>(::QueryState::Running));
+static_assert(static_cast<int>(QueryStatus::Stopped) == static_cast<int>(::QueryState::Stopped));
+static_assert(static_cast<int>(QueryStatus::Failed) == static_cast<int>(::QueryState::Failed));
 
 grpc::Status GRPCServer::RequestQueryStatus(grpc::ServerContext* context, const QueryStatusRequest* request, QueryStatusReply* reply)
 {

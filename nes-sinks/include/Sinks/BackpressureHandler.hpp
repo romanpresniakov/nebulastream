@@ -18,10 +18,9 @@
 #include <deque>
 #include <optional>
 #include <Identifiers/Identifiers.hpp>
-#include <Identifiers/NESStrongType.hpp>
 #include <Runtime/TupleBuffer.hpp>
 #include <folly/Synchronized.h>
-#include <BackpressureChannel.hpp>
+#include <BackpressureManager.hpp>
 
 namespace NES
 {
@@ -30,23 +29,32 @@ namespace NES
 ///
 /// A sink calls `onFull` when its outbound channel rejects a buffer (queue full / max in-flight reached).
 /// The handler stashes the buffer in an internal deque and acquires backpressure from the
-/// associated `BackpressureController` once the deque hits `upperThreshold`.
+/// voter passed to `start` once the deque hits `upperThreshold`.
+/// The voter casts a hard vote, which blocks all sources of the query.
 ///
-/// Exactly one buffer is kept "pending" at any time so the sink has something to retry on its next
-/// call, breaking the deadlock that would arise if both deque and pending slot were empty while
-/// upstream is blocked on backpressure.
+/// While rejected buffers remain, exactly one is marked "pending": it is either being attempted by
+/// the sink or held by a scheduled retry task, outside the deque. Other rejected buffers stay queued.
 ///
-/// `onSuccess` is called when a buffer was accepted by the channel. The handler clears the pending
-/// slot, releases backpressure once the deque drops to `lowerThreshold`, and returns the next
-/// queued buffer (if any) so the sink can immediately attempt the next send.
+/// `onSuccess` is called with the buffer accepted by the channel. Only success of the pending buffer
+/// clears its marker and transfers it to the next queued buffer (if any) for an immediate attempt.
+/// Success of an unrelated buffer leaves the pending retry and deque unchanged.
 class BackpressureHandler
 {
+    struct BufferId
+    {
+        OriginId originId;
+        SequenceNumber sequenceNumber;
+        ChunkNumber chunkNumber;
+
+        bool operator==(const BufferId&) const = default;
+    };
+
     struct State
     {
-        bool hasBackpressure = false;
+        /// Its hard vote is the only record of whether the handler applies backpressure.
+        std::optional<ExternalBackpressureVoter> voter;
         std::deque<TupleBuffer> buffered;
-        SequenceNumber pendingSequenceNumber = INVALID<SequenceNumber>;
-        ChunkNumber pendingChunkNumber = INVALID<ChunkNumber>;
+        std::optional<BufferId> pending;
     };
 
     folly::Synchronized<State> stateLock;
@@ -58,8 +66,11 @@ public:
     /// @param lowerThreshold Number of buffered tuple buffers at which backpressure is released.
     explicit BackpressureHandler(size_t upperThreshold = 1, size_t lowerThreshold = 0); /// NOLINT(fuchsia-default-arguments-declarations)
 
-    std::optional<TupleBuffer> onFull(TupleBuffer buffer, BackpressureController& backpressureController);
-    std::optional<TupleBuffer> onSuccess(BackpressureController& backpressureController);
+    /// Must be called before `onFull` or `onSuccess`, usually in the `start` of the sink.
+    void start(ExternalBackpressureVoter voter);
+
+    std::optional<TupleBuffer> onFull(TupleBuffer buffer);
+    std::optional<TupleBuffer> onSuccess(const TupleBuffer& buffer);
     [[nodiscard]] bool empty() const;
 };
 

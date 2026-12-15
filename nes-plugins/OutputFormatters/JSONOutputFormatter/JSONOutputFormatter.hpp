@@ -16,19 +16,25 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <ostream>
 #include <string>
-#include <unordered_map>
+#include <string_view>
 #include <vector>
-#include <Configurations/Descriptor.hpp>
+#include <Configurations/ConfigField.hpp>
+#include <Configurations/InstantiatedConfigValue.hpp>
 #include <DataTypes/DataType.hpp>
 #include <DataTypes/VarVal.hpp>
 #include <Interface/Record.hpp>
 #include <Interface/RecordBuffer.hpp>
 #include <OutputFormatters/OutputFormatter.hpp>
+#include <OutputFormatters/OutputFormatterDescriptor.hpp>
 #include <Runtime/AbstractBufferProvider.hpp>
+#include <Schema/Schema.hpp>
+#include <Schema/SchemaFwd.hpp>
 #include <Util/Logger/Formatter.hpp>
+#include <ErrorHandling.hpp>
 #include <OutputFormatterRegistry.hpp>
 #include <static.hpp>
 #include <val_arith.hpp>
@@ -37,10 +43,19 @@
 
 namespace NES
 {
+
+struct JSONOutputFormatterConfig
+{
+    std::string valueSerializers;
+    static std::expected<JSONOutputFormatterConfig, Exception> fromConfig(const InstantiatedConfig& config);
+};
+
 class JSONOutputFormatter : public OutputFormatter
 {
 public:
-    explicit JSONOutputFormatter(const std::vector<Record::RecordFieldIdentifier>& fieldNames);
+    static constexpr std::string_view NAME = "JSON";
+
+    explicit JSONOutputFormatter(const std::vector<Record::RecordFieldIdentifier>& fieldNames, const JSONOutputFormatterConfig& config);
 
     [[nodiscard]] nautilus::val<uint64_t> writeFormattedValue(
         const VarVal& value,
@@ -51,7 +66,7 @@ public:
         const RecordBuffer& recordBuffer,
         const nautilus::val<AbstractBufferProvider*>& bufferProvider) const override;
 
-    static DescriptorConfig::Config validateAndFormat(std::unordered_map<std::string, std::string> config);
+    static Schema<QualifiedErasedConfigField, Ordered> getConfigSchema();
 
     /// Registry entry (see OutputFormatterRegistry.hpp).
     static std::unique_ptr<OutputFormatter> provideFormatter(OutputFormatterRegistryArguments arguments);
@@ -64,15 +79,6 @@ private:
     std::vector<std::string> canonicalFieldNames;
 };
 
-}
-
-namespace NES::OutputFormatterConfig
-{
-struct ConfigParametersJSON
-{
-    static inline std::unordered_map<std::string, DescriptorConfig::ConfigParameterContainer> parameterMap
-        = DescriptorConfig::createConfigParameterContainerMap();
-};
 }
 
 FMT_OSTREAM(NES::OutputFormatter);

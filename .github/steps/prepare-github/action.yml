@@ -21,11 +21,11 @@ runs:
   using: 'composite'
   steps:
     - name: Login to Docker Hub
-      shell: bash
-      run: |
-        if [ -n "${{ inputs.docker_username }}" ] && [ -n "${{ inputs.docker_password }}" ]; then
-          echo "${{ inputs.docker_password }}" | docker login -u "${{ inputs.docker_username }}" --password-stdin
-        fi
+      if: ${{ inputs.docker_username != '' && inputs.docker_password != '' }}
+      uses: ./.github/steps/docker-login
+      with:
+        username: ${{ inputs.docker_username }}
+        password: ${{ inputs.docker_password }}
     - name: Maximize build space
       shell: bash
       run: |
@@ -76,6 +76,11 @@ runs:
         sudo rm -rf /usr/local/lib/android
         sudo rm -rf /opt/ghc
         sudo rm -rf /opt/hostedtoolcache/CodeQL
+        # Some GitHub-hosted runners have a much smaller disk. This must not run on self-hosted machines, which keep their software.
+        if [ "$RUNNER_ENVIRONMENT" = "github-hosted" ]; then
+          sudo rm -rf /usr/share/swift /usr/local/.ghcup /usr/local/julia* /opt/google/chrome /opt/microsoft/msedge \
+            /usr/local/share/chromium /opt/hostedtoolcache
+        fi
         df -h
         for pid in "${pids[@]}"; do
           wait "$pid"

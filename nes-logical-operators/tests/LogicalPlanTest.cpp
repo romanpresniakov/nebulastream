@@ -17,16 +17,16 @@
 #include <sstream>
 
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock-matchers.h>
 #include <gtest/gtest.h>
 
+#include <Configurations/ConfigLiteral.hpp>
 #include <Identifiers/Identifier.hpp>
+#include <Identifiers/QualifiedIdentifier.hpp>
 
-#include <Configurations/Descriptor.hpp>
 #include <DataTypes/DataType.hpp>
 #include <DataTypes/DataTypeProvider.hpp>
 #include <DataTypes/UnboundField.hpp>
@@ -44,19 +44,14 @@
 #include <Plans/LogicalPlan.hpp>
 #include <Schema/Schema.hpp>
 #include <Schema/SchemaFwd.hpp>
-#include <Sources/SourceCatalog.hpp>
+#include <Sources/LogicalSource.hpp>
+#include <Sources/SourceConfigSchema.hpp>
 #include <Sources/SourceDescriptor.hpp>
 #include <Traits/Trait.hpp>
 #include <Util/Reflection.hpp>
-#include <Util/UUID.hpp>
-#include <QueryId.hpp>
+
 
 using namespace NES;
-
-QueryId randomQueryId()
-{
-    return QueryId::createLocal(LocalQueryId(generateUUID()));
-}
 
 class LogicalPlanTest : public ::testing::Test
 {
@@ -68,18 +63,18 @@ public:
                     {
                         const auto dummySchema = Schema<UnqualifiedUnboundField, Ordered>{
                             UnqualifiedUnboundField{testFieldIdentifier, DataTypeProvider::provideDataType(DataType::Type::UINT64)}};
-                        auto logicalSource = sourceCatalog.addLogicalSource(Identifier::parse("Source"), dummySchema).value(); /// NOLINT
-                        const std::unordered_map<Identifier, std::string> dummyParserConfig
-                            = {{Identifier::parse("type"), "CSV"},
-                               {Identifier::parse("tuple_delimiter"), "\n"},
-                               {Identifier::parse("field_delimiter"), ","}};
-                        return sourceCatalog /// NOLINT
-                            .addPhysicalSource(
-                                logicalSource,
-                                Identifier::parse("File"),
-                                Host("localhost"),
-                                {{Identifier::parse("file_path"), "/dev/null"}},
-                                dummyParserConfig)
+                        auto logicalSource = LogicalSource{Identifier::parse("Source"), dummySchema};
+                        const Schema<LiteralConfigValue, Ordered> values{
+                            LiteralConfigValue{QualifiedIdentifier::parse("file_path"), "/dev/null"},
+                            LiteralConfigValue{QualifiedIdentifier::parse("host"), "localhost"},
+                            LiteralConfigValue{QualifiedIdentifier::parse("type"), "CSV"},
+                            LiteralConfigValue{QualifiedIdentifier::parse("tuple_delimiter"), "\n"},
+                            LiteralConfigValue{QualifiedIdentifier::parse("field_delimiter"), ","}};
+                        auto configSchema = SourceConfigSchema::create(Identifier::parse("File"), Identifier::parse("CSV")).value();
+                        auto [generalConfig, pluginConfig, inputFormatterDescriptor, declaredSchema]
+                            = configSchema.resolveConfigs(values).value();
+                        return PhysicalSourceBuilder{std::move(generalConfig), std::move(pluginConfig), std::move(inputFormatterDescriptor)}
+                            .build(PhysicalSourceId{1}, *logicalSource.getSchema(), logicalSource.getLogicalSourceName())
                             .value();
                     }()}
         , selectionOp{UnboundFieldAccessLogicalFunction{testFieldIdentifier}}
@@ -91,7 +86,6 @@ protected:
     void SetUp() override { }
 
     Identifier testFieldIdentifier;
-    SourceCatalog sourceCatalog;
     TypedLogicalOperator<SourceNameLogicalOperator> sourceOp;
     TypedLogicalOperator<SourceDescriptorLogicalOperator> sourceOp2;
     TypedLogicalOperator<SelectionLogicalOperator> selectionOp;
@@ -107,7 +101,7 @@ TEST_F(LogicalPlanTest, SingleRootConstructor)
 TEST_F(LogicalPlanTest, MultipleRootsConstructor)
 {
     const std::vector<LogicalOperator> roots = {sourceOp, selectionOp};
-    const auto queryId = randomQueryId();
+    const auto queryId = QueryId{1};
     LogicalPlan plan(queryId, roots);
     EXPECT_EQ(plan.getRootOperators().size(), 2);
     EXPECT_EQ(plan.getQueryId(), queryId);

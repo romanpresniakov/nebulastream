@@ -18,9 +18,7 @@
 #include <string_view>
 #include <typeindex>
 #include <typeinfo>
-#include <unordered_map>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <Identifiers/Identifier.hpp>
@@ -33,6 +31,7 @@
 #include <Plans/LogicalPlan.hpp>
 #include <Rules/Barriers/SemanticAnalysisBarrier.hpp>
 #include <Rules/PlanVisitor.hpp>
+#include <Catalog.hpp>
 #include <ErrorHandling.hpp>
 #include <PlanRuleRegistry.hpp>
 
@@ -42,31 +41,17 @@ namespace NES
 LogicalOperator
 AnonymousSourceBindingRule::bindAnonymousSources(const LogicalOperator& op, const std::vector<LogicalOperator>& children) const
 {
-    if (const auto anonymousSource = op.tryGetAs<AnonymousSourceLogicalOperator>())
+    if (const auto anonymousSourceOpt = op.tryGetAs<AnonymousSourceLogicalOperator>())
     {
+        const auto& anonymousSource = anonymousSourceOpt.value();
         PRECONDITION(children.empty(), "Anonymous source operator must have no children");
-        const auto type = anonymousSource.value()->getSourceType();
-        const auto schema = anonymousSource.value()->getSourceSchema();
-        const auto parserConfig = anonymousSource.value()->getParserConfig();
-        auto sourceConfig = anonymousSource.value()->getSourceConfig();
-
-        /// "host" is not part of the source config — it determines placement, not source behavior.
-        /// It is stored in the config map only because AnonymousSourceLogicalOperator lacks a dedicated host field.
-        auto hostIt = sourceConfig.find(Identifier::parse("host"));
-        if (hostIt == sourceConfig.end())
-        {
-            throw InvalidConfigParameter("`host`");
-        }
-        auto host = Host(hostIt->second);
-        sourceConfig.erase(hostIt);
-
-        const auto descriptorOpt = sourceCatalog->getAnonymousSource(type, schema, host, parserConfig, sourceConfig);
-
-        if (!descriptorOpt.has_value())
-        {
-            throw InvalidConfigParameter("Could not create an anonymous source descriptor because of invalid config parameters");
-        }
-        return LogicalOperator{SourceDescriptorLogicalOperator::create(std::move(descriptorOpt).value())};
+        auto descriptor = catalog->createAnonymousSource(
+            ConnectorKind::Anonymous,
+            anonymousSource->getSourceSchema(),
+            anonymousSource->getGeneralSourceConfig(),
+            anonymousSource->getPluginSourceConfig(),
+            anonymousSource->getInputFormatterDescriptor());
+        return LogicalOperator{SourceDescriptorLogicalOperator::create(std::move(descriptor))};
     }
 
     if (op.tryGetAs<SourceNameLogicalOperator>())
@@ -94,7 +79,7 @@ std::set<std::type_index> AnonymousSourceBindingRule::neededBy() const
 /// NOLINTNEXTLINE(performance-unnecessary-value-param)
 PlanRuleRegistryReturnType AnonymousSourceBindingRule::create(PlanRuleRegistryArguments arguments)
 {
-    return AnonymousSourceBindingRule{arguments.sourceCatalog};
+    return AnonymousSourceBindingRule{arguments.catalog};
 }
 
 }

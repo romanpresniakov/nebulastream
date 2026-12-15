@@ -30,7 +30,7 @@ spelling matches its uppercase-normalized form; for example, `stream` matches `"
 
 ```sql
 CREATE LOGICAL SOURCE "quotedSource" ("mixedValue" UINT64);
-CREATE SINK "quotedSink" ("projectedValue" UINT64) TYPE Void;
+CREATE SINK "quotedSink" ("projectedValue" UINT64) TYPE Void SET ('NATIVE' AS OUTPUT_FORMATTER."TYPE");
 
 SELECT "mixedValue" AS "projectedValue"
 FROM "quotedSource"
@@ -84,68 +84,95 @@ CREATE LOGICAL SOURCE endless(ts UINT64);
 CREATE PHYSICAL SOURCE FOR endless
 TYPE Generator
 SET(
-    'ALL' as "SOURCE".STOP_GENERATOR_WHEN_SEQUENCE_FINISHES,
+    'ALL' as GENERATOR_SOURCE.STOP_GENERATOR_WHEN_SEQUENCE_FINISHES,
     'CSV' as INPUT_FORMATTER."TYPE",
-    'emit_rate 10' AS "SOURCE".GENERATOR_RATE_CONFIG,
-    10000000 AS "SOURCE".MAX_RUNTIME_MS,
-    1 AS "SOURCE".SEED,
-    'SEQUENCE UINT64 0 10000000 1' AS "SOURCE".GENERATOR_SCHEMA
+    'emit_rate 10' AS GENERATOR_SOURCE.GENERATOR_RATE_CONFIG,
+    10000000 AS GENERATOR_SOURCE.MAX_RUNTIME_MS,
+    1 AS GENERATOR_SOURCE.SEED,
+    'SEQUENCE UINT64 0 10000000 1' AS GENERATOR_SOURCE.GENERATOR_SCHEMA
 );
 
 -- 3. Create a sink (file output)
 CREATE SINK someSink(TS UINT64)
 TYPE File
 SET(
-    'out.csv' as "SINK".FILE_PATH,
-    'CSV' as "SINK".OUTPUT_FORMAT
+    'out.csv' as FILE_SINK.FILE_PATH,
+    'CSV' as OUTPUT_FORMATTER."TYPE"
 );
 
 -- 4. Check queries (should be empty initially)
 SHOW QUERIES;
--- Returns: []
+-- Returns: {"command": "SHOW QUERIES", "columns": [...], "rows": []}
 
 -- 5. Submit a query
 SELECT TS FROM ENDLESS INTO SOMESINK;
--- Returns: [{"query_id":"<query-id>"}]
+-- Returns: {"command": "CREATE QUERY", "columns": [...], "rows": [{"id": 1, "state": "Pending", ...}]}
 
 -- 6. View running queries
 SHOW QUERIES;
--- Returns: Array with global and local query instances
--- Query statuses: "Running" | "Registered" | "Started"
+-- Returns: one row per query, see the structure below
+-- Query states: "Pending" | "Started" | "Running" | "Completed" | "Stopped" | "Failed"
 
 -- 7. Filter queries by ID
-SHOW QUERIES WHERE ID = '<query-id>';
+SHOW QUERIES WHERE ID = 1;
 
 -- 8. Drop a query
-DROP QUERY WHERE ID = '<query-id>';
+DROP QUERY WHERE ID = 1;
+-- Returns: {"command": "DROP QUERY", "columns": [...], "rows": [{"id": 1, "state": "Running", ...}]}
 
--- 9. Verify cleanup
+-- 9. Verify cleanup, once the query has stopped
 SHOW QUERIES;
--- Returns: []
+-- Returns: {"command": "SHOW QUERIES", "columns": [...], "rows": []}
 ```
 
 **Expected Response Structure:**
 
+Every statement returns one table.
+`command` is the type of the statement, `columns` lists the columns in order, and each entry of `rows` is an object with one key per column.
+A statement without a match returns the columns and no rows.
+With `-f JSON`, the REPL prints each table as one line of JSON.
+Formatted, e.g., with `jq`, the result of step 6 is:
+
 ```json
 {
-  "query_id": "amazing_stallion",
-  "query_status": "Running",
-  "running": {
-    "formatted": "2025-11-18 15:06:57.377000",
-    "since_epoch": 1763478417377000,
-    "unit": "microseconds"
-  },
-  "started": {
-    "formatted": "2025-11-18 15:06:57.369000",
-    "since_epoch": 1763478417369000,
-    "unit": "microseconds"
-  },
-  "stopped": {
-    "formatted": "1970-01-01 00:00:00.000000",
-    "since_epoch": 0,
-    "unit": "microseconds"
-  }
+  "command": "SHOW QUERIES",
+  "columns": [
+    {
+      "name": "id"
+    },
+    {
+      "name": "name"
+    },
+    {
+      "name": "state"
+    },
+    {
+      "name": "start_timestamp"
+    },
+    {
+      "name": "stop_timestamp"
+    },
+    {
+      "name": "error"
+    },
+    {
+      "name": "sql"
+    }
+  ],
+  "rows": [
+    {
+      "id": 1,
+      "name": "DF69227B-CF1C-415F-BB9F-9B75C125AFFE",
+      "state": "Running",
+      "start_timestamp": "2026-12-08T10:34:49.725Z",
+      "stop_timestamp": null,
+      "error": null,
+      "sql": "SELECT TS FROM ENDLESS INTO SOMESINK"
+    }
+  ]
 }
 ```
+
+With `-f TEXT`, the REPL prints the same columns as a text table, with the timestamps in local time and only the first 60 characters of `sql`.
 
 For distributed, multi-worker deployments, see [NebuLi: Distributed Deployment]({{< ref "Distributed" >}}).

@@ -65,10 +65,8 @@ NLJInnerProbePhysicalOperator::NLJInnerProbePhysicalOperator(
 {
 }
 
-void NLJInnerProbePhysicalOperator::open(ExecutionContext& executionCtx, RecordBuffer& recordBuffer) const
+void NLJInnerProbePhysicalOperator::probeWindow(ExecutionContext& executionCtx, RecordBuffer& recordBuffer) const
 {
-    StreamJoinProbePhysicalOperator::open(executionCtx, recordBuffer);
-
     /// Parse trigger buffer — for inner join, always 1 left + 1 right slice end
     const auto triggerRef = static_cast<nautilus::val<EmittedNLJWindowTrigger*>>(recordBuffer.getMemArea());
     const auto windowInfoRef = getMemberRef(triggerRef, &EmittedNLJWindowTrigger::windowInfo);
@@ -87,36 +85,7 @@ void NLJInnerProbePhysicalOperator::open(ExecutionContext& executionCtx, RecordB
 
     const PagedVectorRef leftPagedVector(BorrowedNautilusBuffer::from(leftPagedVectorRef), leftTupleLayout);
     const PagedVectorRef rightPagedVector(BorrowedNautilusBuffer::from(rightPagedVectorRef), rightTupleLayout);
-    const auto numberOfTuplesLeft = leftPagedVector.getNumberOfRecords();
-    const auto numberOfTuplesRight = rightPagedVector.getNumberOfRecords();
-
-    /// Outer loop should have more no. tuples
-    if (numberOfTuplesLeft < numberOfTuplesRight)
-    {
-        performNLJ(
-            leftPagedVector,
-            rightPagedVector,
-            *leftTupleLayout,
-            *rightTupleLayout,
-            leftKeyFieldNames,
-            rightKeyFieldNames,
-            executionCtx,
-            windowStart,
-            windowEnd);
-    }
-    else
-    {
-        performNLJ(
-            rightPagedVector,
-            leftPagedVector,
-            *rightTupleLayout,
-            *leftTupleLayout,
-            rightKeyFieldNames,
-            leftKeyFieldNames,
-            executionCtx,
-            windowStart,
-            windowEnd);
-    }
+    performNLJSmallerSideOuter(leftPagedVector, rightPagedVector, executionCtx, windowStart, windowEnd);
 }
 
 }

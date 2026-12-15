@@ -142,7 +142,7 @@ std::expected<std::vector<size_t>, ImportError> shapeFromPartial(const ov::Parti
 
     /// Only the leading (batch) dimension may be variable: inference feeds the model one tuple
     /// at a time, so a dynamic batch is resolved to 1. Warn rather than reject, so a stock model
-    /// does not have to be re-exported. For a FLOAT32 schema `ModelCatalog::registerModel` still
+    /// does not have to be re-exported. For a FLOAT32 schema the validation when a model is created still
     /// rejects the model if the resolved shape does not match the field count the user declared.
     /// Every other dimension must be static: its extent sizes the per-tuple buffer, so a dynamic
     /// one would leave the tensor size unknown.
@@ -155,12 +155,13 @@ std::expected<std::vector<size_t>, ImportError> shapeFromPartial(const ov::Parti
 
         if (isDynamic && index != 0)
         {
-            return std::unexpected(ImportError{fmt::format(
-                "OpenVINO model {} tensor has a dynamic dimension at index {} (shape {}). Only the first (batch) "
-                "dimension may be dynamic.",
-                role,
-                index,
-                partialShape.to_string())});
+            return std::unexpected(
+                ImportError{fmt::format(
+                    "OpenVINO model {} tensor has a dynamic dimension at index {} (shape {}). Only the first (batch) "
+                    "dimension may be dynamic.",
+                    role,
+                    index,
+                    partialShape.to_string())});
         }
 
         if (isDynamic)
@@ -192,11 +193,12 @@ std::expected<void, ImportError> validateBatchDimension(const std::vector<size_t
 {
     if (shape.size() >= 2 && shape.front() > 1)
     {
-        return std::unexpected(ImportError{fmt::format(
-            "OpenVINO model input tensor has a fixed batch dimension of {} (shape [{}]). Model inference evaluates one tuple at a "
-            "time, so the leading dimension must be 1 or dynamic.",
-            shape.front(),
-            fmt::join(shape, ", "))});
+        return std::unexpected(
+            ImportError{fmt::format(
+                "OpenVINO model input tensor has a fixed batch dimension of {} (shape [{}]). Model inference evaluates one tuple at a "
+                "time, so the leading dimension must be 1 or dynamic.",
+                shape.front(),
+                fmt::join(shape, ", "))});
     }
     return {};
 }

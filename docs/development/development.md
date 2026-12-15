@@ -46,6 +46,11 @@ Using `libstdc++` leads to better resolution of debug symbols on Linux, using CL
 > We currently do not provide pre-built `libstdc++` development images for ARM architectures.  
 > However, you can build them locally by using the `-l` flag with the installation script.
 
+> [!NOTE]
+> Pre-built development images do not include debug builds of the dependencies, to keep them small.
+> A Debug build of NebulaStream then links the release builds of the dependencies, so you cannot step through their code with full debug information.
+> If you need that, build the image locally by using the `-l` flag with the installation script. This is slower, but includes the debug builds.
+
 
 > [!NOTE]
 > All commands need to be run from the **root of the git repository**!
@@ -213,7 +218,7 @@ for its query compilation, which will take a while to build locally. You can fol
 of the [base.dockerfile](https://github.com/nebulastream/nebulastream/blob/main/docker/dependency/Base.dockerfile) to
 replicate on Ubuntu or Debian systems.
 
-The compiler toolchain is based on `llvm-19` and libc++-19, and we use the mold linker for its better performance.
+The compiler toolchain is based on `llvm-22` and libc++-22, and we use the mold linker for its better performance.
 Follow the [llvm documentation](https://apt.llvm.org/) to install a recent toolchain via your package manager.
 
 ### Local VCPKG with DCMAKE_TOOLCHAIN_FILE

@@ -15,65 +15,38 @@
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
+#include <expected>
 #include <memory>
-#include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
-#include <Configurations/Descriptor.hpp>
-#include <DataTypes/DataType.hpp>
+#include <Configurations/ConfigField.hpp>
+#include <Configurations/InstantiatedConfigValue.hpp>
 #include <Interface/BufferRef/TupleBufferRef.hpp>
-#include <Interface/Record.hpp>
-#include <Sources/SourceDescriptor.hpp>
-#include <Util/Strings.hpp>
+#include <Schema/Schema.hpp>
+#include <Schema/SchemaFwd.hpp>
 #include <ErrorHandling.hpp>
 #include <InputFormatIndexer.hpp>
-#include <InputFormatterDescriptor.hpp>
 #include <RawBufferIndex.hpp>
-#include <RawValueParser.hpp>
+#include <ValueDeserializerUtil.hpp>
 #include <static.hpp>
 
 namespace NES
 {
 
-/// Resolves a single-byte delimiter parameter, unescaping textual escape sequences such as "\n" or "\t" first.
-inline std::optional<char>
-tryGetDelimiter(const std::unordered_map<std::string, std::string>& config, const std::string_view key, const char defaultValue)
+/// Formatter-defined config struct: instantiated from the generic config by the
+/// InputFormatterConfig registry entry, carried through the InputFormatterDescriptor as std::any,
+/// and serialized via reflection of exactly this struct (all members are reflectable).
+struct CSVInputFormatterConfig
 {
-    const auto it = config.find(std::string{key});
-    if (it == config.end())
-    {
-        return defaultValue;
-    }
-    const auto unescaped = unescapeSpecialCharacters(it->second);
-    return (unescaped.size() == 1) ? std::optional<char>{unescaped.front()} : std::nullopt;
-}
+    bool allowCommasInStrings;
+    char tupleDelimiter;
+    char fieldDelimiter;
+    std::string valueDeserializers;
 
-struct ConfigParametersCSVInputFormatIndexer
-{
-    static inline const DescriptorConfig::ConfigParameter<bool> ALLOW_COMMAS_IN_STRINGS{
-        "ALLOW_COMMAS_IN_STRINGS",
-        true,
-        [](const std::unordered_map<std::string, std::string>& config)
-        { return DescriptorConfig::tryGet(ALLOW_COMMAS_IN_STRINGS, config); }};
-
-    static inline const DescriptorConfig::ConfigParameter<char> TUPLE_DELIMITER{
-        "TUPLE_DELIMITER",
-        '\n',
-        [](const std::unordered_map<std::string, std::string>& config) { return tryGetDelimiter(config, "TUPLE_DELIMITER", '\n'); }};
-
-    static inline const DescriptorConfig::ConfigParameter<char> FIELD_DELIMITER{
-        "FIELD_DELIMITER",
-        ',',
-        [](const std::unordered_map<std::string, std::string>& config) { return tryGetDelimiter(config, "FIELD_DELIMITER", ','); }};
-
-    static inline std::unordered_map<std::string, DescriptorConfig::ConfigParameterContainer> parameterMap
-        = DescriptorConfig::createConfigParameterContainerMap(
-            InputFormatterDescriptor::parameterMap, ALLOW_COMMAS_IN_STRINGS, TUPLE_DELIMITER, FIELD_DELIMITER);
+    static std::expected<CSVInputFormatterConfig, Exception> fromConfig(const InstantiatedConfig& config);
 };
 
 class CSVInputFormatIndexer : public InputFormatIndexer
@@ -90,24 +63,46 @@ public:
     static constexpr size_t SIZE_OF_FIELD_DELIMITER = 1;
 
     explicit CSVInputFormatIndexer(
-        Private, const char tupleDelimiter, const char fieldDelimiter, const bool allowCommasInStrings, const size_t numberOfFields)
+        Private,
+        const char tupleDelimiter,
+        const char fieldDelimiter,
+        const bool allowCommasInStrings,
+        const std::vector<Record::RecordFieldIdentifier>& fieldNames,
+        const std::string& deserializerOverrides)
         : tupleDelimiter(tupleDelimiter)
         , fieldDelimiter(fieldDelimiter)
         , allowCommasInStrings(allowCommasInStrings)
-        , numberOfFields(numberOfFields)
+        , numberOfFields(fieldNames.size())
         , nullValues({""})
     {
+        deserializerTypes[DataType::Type::UINT8] = "DefaultUINT8";
+        deserializerTypes[DataType::Type::UINT16] = "DefaultUINT16";
+        deserializerTypes[DataType::Type::UINT32] = "DefaultUINT32";
+        deserializerTypes[DataType::Type::UINT64] = "DefaultUINT64";
+        deserializerTypes[DataType::Type::INT8] = "DefaultINT8";
+        deserializerTypes[DataType::Type::INT16] = "DefaultINT16";
+        deserializerTypes[DataType::Type::INT32] = "DefaultINT32";
+        deserializerTypes[DataType::Type::INT64] = "DefaultINT64";
+        deserializerTypes[DataType::Type::FLOAT32] = "DefaultF32";
+        deserializerTypes[DataType::Type::FLOAT64] = "DefaultF64";
+        deserializerTypes[DataType::Type::BOOLEAN] = "DefaultBOOL";
+        deserializerTypes[DataType::Type::CHAR] = "DefaultCHAR";
+        deserializerTypes[DataType::Type::VARSIZED] = "DefaultVARSIZED";
+
+        /// Override the datatype defaults for the fields that the user configured a deserializer for
+        fieldDeserializerTypes = parseValueDeserializerOverrides(deserializerOverrides, fieldNames);
     }
 
     /// Delegate constructor that applies preconditions before safely calling the constructor
-    static std::unique_ptr<CSVInputFormatIndexer> create(const InputFormatterDescriptor& config, const TupleBufferRef& tupleBufferRef)
+    static std::unique_ptr<CSVInputFormatIndexer> create(const CSVInputFormatterConfig& config, const TupleBufferRef& tupleBufferRef)
     {
         return std::make_unique<CSVInputFormatIndexer>(
             Private{},
-            config.getFromConfig(ConfigParametersCSVInputFormatIndexer::TUPLE_DELIMITER),
-            config.getFromConfig(ConfigParametersCSVInputFormatIndexer::FIELD_DELIMITER),
-            config.getFromConfig(ConfigParametersCSVInputFormatIndexer::ALLOW_COMMAS_IN_STRINGS),
-            tupleBufferRef.getAllDataTypes().size());
+            config.tupleDelimiter,
+            config.fieldDelimiter,
+            config.allowCommasInStrings,
+            tupleBufferRef.getAllFieldNames(),
+            config.valueDeserializers);
     }
 
     ~CSVInputFormatIndexer() override = default;
@@ -118,11 +113,9 @@ public:
 
     [[nodiscard]] std::string_view getFieldDelimitingBytes() const override { return {&fieldDelimiter, SIZE_OF_FIELD_DELIMITER}; }
 
-    [[nodiscard]] QuotationType getQuotationType() const override { return QuotationType::NONE; }
-
     [[nodiscard]] const std::vector<std::string>& getNullValues() const override { return nullValues; }
 
-    static DescriptorConfig::Config validateAndFormat(std::unordered_map<std::string, std::string> config);
+    static Schema<QualifiedErasedConfigField, Ordered> getConfigSchema();
 
 protected:
     [[nodiscard]] std::ostream& toString(std::ostream& str) const override;

@@ -144,14 +144,20 @@ void BufferManager::initialize()
     auto memorySizeInBytes = pages * page_size;
 
     uint64_t requiredMemorySpace = this->bufferSize * this->numOfBuffers;
-    double percentage = (100.0 * requiredMemorySpace) / memorySizeInBytes;
-    NES_DEBUG("NES memory allocation requires {} out of {} (so {}%) available bytes", requiredMemorySpace, memorySizeInBytes, percentage);
-
-    INVARIANT(
-        requiredMemorySpace < memorySizeInBytes,
-        "NES tries to allocate more memory than physically available requested={} available={}",
+    NES_DEBUG(
+        "NES memory allocation requires {} out of {} (so {}%) available bytes",
         requiredMemorySpace,
-        memorySizeInBytes);
+        memorySizeInBytes,
+        (100.0 * requiredMemorySpace) / memorySizeInBytes);
+
+    /// The size comes from the worker configuration (total_memory_in_bytes), so this check must stay in release builds.
+    if (requiredMemorySpace >= memorySizeInBytes)
+    {
+        throw CannotAllocateBuffer(
+            "the buffer pool needs {} bytes, but only {} bytes of physical memory are available; lower total_memory_in_bytes",
+            requiredMemorySpace,
+            memorySizeInBytes);
+    }
     if (withAlignment > 0)
     {
         PRECONDITION(
@@ -178,7 +184,10 @@ void BufferManager::initialize()
     /// One extra trailing redzone guards the data region of the very last slot.
     allocatedAreaSize = (offsetBetweenBuffers * numOfBuffers) + redzoneSize;
     basePointer = static_cast<uint8_t*>(memoryResource->allocate(allocatedAreaSize, withAlignment));
-    INVARIANT(basePointer, "memory allocation failed, because 'basePointer' was a nullptr");
+    if (basePointer == nullptr)
+    {
+        throw CannotAllocateBuffer("could not allocate {} bytes for the buffer pool", allocatedAreaSize);
+    }
 
 #ifndef NDEBUG
     constexpr std::array marker{'N', 'E', 'B', 'U', 'S', 'T', 'R', 'M'};

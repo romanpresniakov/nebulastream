@@ -32,7 +32,6 @@
 #include <magic_enum/magic_enum.hpp>
 
 /// NOLINTNEXTLINE(misc-include-cleaner)
-#include <Configurations/Descriptor.hpp>
 #include <Configurations/Enums/EnumWrapper.hpp>
 #include <DataTypes/DataType.hpp>
 #include <DataTypes/UnboundField.hpp>
@@ -342,12 +341,13 @@ JoinTimeCharacteristic JoinLogicalOperator::getJoinTimeCharacteristics() const
 Reflected Reflector<TypedLogicalOperator<JoinLogicalOperator>>::operator()(
     const TypedLogicalOperator<JoinLogicalOperator>& op, const ReflectionContext& context) const
 {
-    return context.reflect(detail::ReflectedJoinLogicalOperator{
-        .operatorId = op.getId(),
-        .joinFunction = op->getJoinFunction(),
-        .windowType = op->getWindowType(),
-        .timestampFields = op->getJoinTimeCharacteristics(),
-        .joinType = op->getJoinType()});
+    return context.reflect(
+        detail::ReflectedJoinLogicalOperator{
+            .operatorId = op.getId(),
+            .joinFunction = op->getJoinFunction(),
+            .windowType = op->getWindowType(),
+            .timestampFields = op->getJoinTimeCharacteristics(),
+            .joinType = op->getJoinType()});
 }
 
 Unreflector<TypedLogicalOperator<JoinLogicalOperator>>::Unreflector(ContextType operatorMapping) : plan(std::move(operatorMapping))

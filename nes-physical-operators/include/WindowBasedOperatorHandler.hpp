@@ -14,10 +14,13 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
+#include <set>
 #include <vector>
 #include <Identifiers/Identifiers.hpp>
 #include <Runtime/Execution/OperatorHandler.hpp>
@@ -27,6 +30,8 @@
 #include <SliceStore/WindowSlicesStoreInterface.hpp>
 #include <Time/Timestamp.hpp>
 #include <Watermark/MultiOriginWatermarkProcessor.hpp>
+#include <Watermark/WatermarkGapThrottle.hpp>
+#include <folly/Synchronized.h>
 #include <PipelineExecutionContext.hpp>
 
 namespace NES
@@ -57,8 +62,10 @@ struct BufferMetaData
 class WindowBasedOperatorHandler : public OperatorHandler
 {
 public:
+    /// With a `maxWatermarkGap` other than 0 and several input origins, votes for backpressure with a `WatermarkGapThrottle`.
     WindowBasedOperatorHandler(
         const std::vector<OriginId>& inputOrigins,
+        uint64_t maxWatermarkGap,
         OriginId outputOriginId,
         std::unique_ptr<WindowSlicesStoreInterface> sliceAndWindowStore);
 
@@ -70,14 +77,16 @@ public:
     WindowSlicesStoreInterface& getSliceAndWindowStore() const;
 
     /// Updates the corresponding watermark processor, and then garbage collects all slices and windows that are not valid anymore.
-    void garbageCollectSlicesAndWindows(const BufferMetaData& bufferMetaData) const;
+    void garbageCollectSlicesAndWindows(const BufferMetaData& bufferMetaData);
+
+    /// Returns the watermark of the origin, which is the lower bound for the timestamps of an in-order buffer of that origin.
+    /// Slices at or above the lower bound are not garbage collected until the matching call to finishBuildBuffer.
+    [[nodiscard]] Timestamp startBuildBuffer(OriginId originId);
+    void finishBuildBuffer(Timestamp lowerBound);
 
     /// Checks and triggers windows that are ready to be triggered, e.g., the watermark has passed the window end for time-based windows.
     /// This method updates the watermarkProcessor and is thread-safe
     virtual void checkAndTriggerWindows(const BufferMetaData& bufferMetaData, PipelineExecutionContext* pipelineCtx);
-
-    /// Triggers all windows that have not been already emitted to the probe
-    virtual void triggerAllWindows(PipelineExecutionContext* pipelineCtx);
 
     /// Gives the specific operator handler the chance to provide a function that creates new slices
     /// This method is being called whenever a new slice is needed, e.g., receiving a timestamp that is not yet in the slice store.
@@ -89,8 +98,7 @@ protected:
     /// Each window operator can be specific about what to do if the given slices are ready to be emitted
     virtual void triggerSlices(
         const std::map<WindowInfoAndSequenceNumber, std::vector<std::shared_ptr<Slice>>>& slicesAndWindowInfo,
-        PipelineExecutionContext* pipelineCtx)
-        = 0;
+        PipelineExecutionContext* pipelineCtx) = 0;
 
     std::unique_ptr<WindowSlicesStoreInterface> sliceAndWindowStore;
     std::unique_ptr<MultiOriginWatermarkProcessor> watermarkProcessorBuild;
@@ -98,5 +106,10 @@ protected:
     uint64_t numberOfWorkerThreads = 0;
     const OriginId outputOriginId;
     const std::vector<OriginId> inputOrigins;
+    /// A window can only become triggerable when the global watermark advances past this value.
+    std::atomic<Timestamp::Underlying> highestTriggeredWatermark{Timestamp::INITIAL_VALUE};
+    /// Lower bounds of all buffers that are currently processed by a build operator.
+    folly::Synchronized<std::multiset<Timestamp::Underlying>> buildLowerBounds;
+    std::optional<WatermarkGapThrottle> watermarkGapThrottle;
 };
 }

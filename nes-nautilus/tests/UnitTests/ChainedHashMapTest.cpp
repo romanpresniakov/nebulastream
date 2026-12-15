@@ -87,6 +87,7 @@ KeyValueReference makeEmptyReference(const TestUtils::TestableChainedHashMap& ch
 /// Capped at ~2^18 bits (32KB): the bit area is inline in the map's unpooled TupleBuffer and the allocator
 /// reserves 10x the rolling average per chunk, so a larger map buffer blows the tests' unpooled budget.
 /// Not constexpr: the validating constructor is not a constant expression.
+/// NOLINTNEXTLINE(bugprone-throwing-static-initialization) test parameters
 const std::array<Nautilus::Interface::BloomFilterParams, 4> BLOOM_COLLISION_EXTREMES = {
     Nautilus::Interface::BloomFilterParams{4, 5e-4}, /// 64 bits, 11 hashes
     Nautilus::Interface::BloomFilterParams{44, 0.9}, /// 64 bits, 1 hash
@@ -472,19 +473,26 @@ TEST(ChainedHashMapIteratorTest, emptyMapIsAnEmptyRange)
     auto hashMapBuffer = bufferManager->getUnpooledBuffer(ChainedHashMap::calculateBufferSize(numberOfBuckets, 0)).value();
     ChainedHashMap::init(hashMapBuffer, hashMapConfig);
 
-    auto engine = TestUtils::makeEngine(TestUtils::EngineMode::Interpreter);
-    auto iterate = engine.registerFunction(std::function(
-        /// NOLINTNEXTLINE(performance-unnecessary-value-param): registerFunction requires val<FunctionArguments> by value.
-        [hashMapConfig](nautilus::val<TupleBuffer*> buffer)
-        {
-            const ChainedHashMapRef ref{BorrowedNautilusBuffer::from(buffer), hashMapConfig};
-            for (const auto entry : ref)
-            {
-                std::ignore = entry;
-            }
-        }));
+    for (const auto mode : {TestUtils::EngineMode::Interpreter, TestUtils::EngineMode::Compiler})
+    {
+        auto engine = TestUtils::makeEngine(mode);
+        auto iterate = engine.registerFunction(
+            std::function(
+                /// NOLINTNEXTLINE(performance-unnecessary-value-param): registerFunction requires val<FunctionArguments> by value.
+                [hashMapConfig](nautilus::val<TupleBuffer*> buffer)
+                {
+                    const ChainedHashMapRef ref{BorrowedNautilusBuffer::from(buffer), hashMapConfig};
+                    nautilus::val<uint64_t> count = 0;
+                    for (const auto entry : ref)
+                    {
+                        std::ignore = entry;
+                        ++count;
+                    }
+                    return count;
+                }));
 
-    EXPECT_NO_THROW(iterate(&hashMapBuffer));
+        EXPECT_EQ(iterate(&hashMapBuffer), 0);
+    }
 }
 
 /// Same properties, but with the in-map BloomFilter enabled at random sizing. findOrCreateEntry consults

@@ -15,8 +15,11 @@
 #include <Model.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
@@ -24,11 +27,16 @@
 #include <utility>
 #include <vector>
 
+#include <magic_enum/magic_enum.hpp>
 #include <openssl/evp.h>
 
+#include <DataTypes/DataType.hpp>
+#include <DataTypes/UnboundField.hpp>
+#include <Schema/Schema.hpp>
+#include <Schema/SchemaFwd.hpp>
 #include <Util/Reflection.hpp>
 #include <ErrorHandling.hpp>
-#include <ModelCatalog.hpp>
+#include <Inference.hpp>
 
 namespace NES
 {
@@ -50,13 +58,19 @@ struct
     std::optional<std::string> name;
     std::optional<std::string> path;
     std::optional<Reflected> imported;
-    std::optional<ModelFieldList> inputs;
-    std::optional<ModelFieldList> outputs;
+    std::optional<Schema<UnqualifiedUnboundField, Ordered>> inputs;
+    std::optional<Schema<UnqualifiedUnboundField, Ordered>> outputs;
 };
 }
 
 namespace
 {
+
+enum class Role : std::uint8_t
+{
+    Input,
+    Output
+};
 
 std::string bytesToBase64(std::span<const std::byte> data)
 {
@@ -124,12 +138,13 @@ detail::RefCountedByteBuffer base64ToBytes(std::string_view data)
 
 Reflected Reflector<ImportedModel>::operator()(const ImportedModel& model, const ReflectionContext& context) const
 {
-    return context.reflect(detail::ReflectedImportedModel{
-        .modelGraph = std::make_optional(bytesToBase64(model.getBackendModel().modelGraphView())),
-        .modelWeights = std::make_optional(bytesToBase64(model.getBackendModel().modelWeightsView())),
-        .functionName = std::make_optional(model.getFunctionName()),
-        .inputShape = std::make_optional(model.getInputShapes()),
-        .outputShape = std::make_optional(model.getOutputShape())});
+    return context.reflect(
+        detail::ReflectedImportedModel{
+            .modelGraph = std::make_optional(bytesToBase64(model.getBackendModel().modelGraphView())),
+            .modelWeights = std::make_optional(bytesToBase64(model.getBackendModel().modelWeightsView())),
+            .functionName = std::make_optional(model.getFunctionName()),
+            .inputShape = std::make_optional(model.getInputShapes()),
+            .outputShape = std::make_optional(model.getOutputShape())});
 }
 
 ImportedModel Unreflector<ImportedModel>::operator()(const Reflected& rfl, const ReflectionContext& context) const
@@ -146,31 +161,136 @@ ImportedModel Unreflector<ImportedModel>::operator()(const Reflected& rfl, const
 
 Reflected Reflector<RegisteredModel>::operator()(const RegisteredModel& model, const ReflectionContext& context) const
 {
-    return context.reflect(detail::ReflectedRegisteredModel{
-        .name = std::make_optional(model.getName()),
-        .path = std::make_optional(model.getPath().string()),
-        .imported = std::make_optional(Reflector<ImportedModel>{}(model.getImported(), context)),
-        .inputs = std::make_optional(model.getSchema().inputs),
-        .outputs = std::make_optional(model.getSchema().outputs)});
+    return context.reflect(
+        detail::ReflectedRegisteredModel{
+            .name = std::make_optional(model.getName()),
+            .path = std::make_optional(model.getPath().string()),
+            .imported = std::make_optional(Reflector<ImportedModel>{}(model.getImported(), context)),
+            .inputs = std::make_optional(model.getSchema().inputs),
+            .outputs = std::make_optional(model.getSchema().outputs)});
 }
 
 RegisteredModel Unreflector<RegisteredModel>::operator()(const Reflected& rfl, const ReflectionContext& context) const
 {
-    auto reflected = context.unreflect<detail::ReflectedRegisteredModel>(rfl);
-    if (!reflected.name.has_value() || !reflected.path.has_value() || !reflected.imported.has_value() || !reflected.inputs.has_value()
-        || !reflected.outputs.has_value())
+    auto [name, path, imported, inputs, outputs] = context.unreflect<detail::ReflectedRegisteredModel>(rfl);
+    if (!name.has_value() || !path.has_value() || !imported.has_value() || !inputs.has_value() || !outputs.has_value())
     {
-        throw NES::CannotDeserialize("Failed to deserialize RegisteredModel");
+        throw CannotDeserialize("Failed to deserialize RegisteredModel");
     }
     /// Bypasses catalog validation: the coordinator already validated; the worker trusts the reflected form.
     /// Schema's user-declared destructor suppresses its implicit move ctor; std::move on the field initializers
     /// would just rebind to copy-from-const-ref. Pass by value.
-    ModelSchema schema{.inputs = reflected.inputs.value(), .outputs = reflected.outputs.value()};
+    ModelSchema schema{.inputs = inputs.value(), .outputs = outputs.value()};
     return RegisteredModel{
-        std::move(reflected.name).value(),
-        std::filesystem::path(std::move(reflected.path).value()),
-        context.unreflect<ImportedModel>(reflected.imported.value()),
+        std::move(name).value(),
+        std::filesystem::path(std::move(path).value()),
+        context.unreflect<ImportedModel>(imported.value()),
         std::move(schema)};
+}
+
+RegisteredModel RegisteredModel::create(std::string name, std::filesystem::path path, ModelSchema schema)
+{
+    if (!std::filesystem::exists(path))
+    {
+        throw InvalidStatement("Model path does not exist: {}", path);
+    }
+
+    /// Coordinator-side: only import the model — signature is scraped during
+    /// import. The compile step runs later on the worker, during lowering.
+    auto imported = importModel(path);
+    if (!imported)
+    {
+        throw CannotLoadModel("Failed to import model '{}': {}", name, imported.error().message);
+    }
+
+    /// The runtime is f32-only and the physical operator writes/reads one f32
+    /// slot per non-VARSIZED field. So declared fields must be FLOAT32, except
+    /// for the bulk-byte VARSIZED escape hatch — a single field that mirrors
+    /// the whole tensor verbatim. Validating this here makes
+    /// `model ↔ modelSchema` compatibility an invariant downstream.
+    ///
+    /// On the input side, a model with several input tensors takes one VARSIZED
+    /// field per tensor, mapped positionally. FLOAT32 and VARSIZED fields cannot be mixed.
+    const auto validateSide = [&](const Schema<UnqualifiedUnboundField, Ordered>& fields,
+                                  const std::vector<std::vector<size_t>>& tensorShapes,
+                                  const Role role)
+    {
+        bool hasVarsized = false;
+        bool hasFloat32 = false;
+        for (const auto& field : fields)
+        {
+            const auto type = field.getDataType().type;
+            if (type != DataType::Type::FLOAT32 && type != DataType::Type::VARSIZED)
+            {
+                throw CannotLoadModel(
+                    "Model '{}' {} field '{}': type must be FLOAT32 or VARSIZED",
+                    name,
+                    magic_enum::enum_name(role),
+                    field.getFullyQualifiedName());
+            }
+            if (type == DataType::Type::VARSIZED)
+            {
+                hasVarsized = true;
+            }
+            if (type == DataType::Type::FLOAT32)
+            {
+                hasFloat32 = true;
+            }
+            if (hasVarsized && hasFloat32)
+            {
+                throw CannotLoadModel("Model '{}' {}: Mixing different types is not allowed!", name, magic_enum::enum_name(role));
+            }
+        }
+
+        if (hasVarsized && fields.size() != 1 && role == Role::Output)
+        {
+            throw CannotLoadModel(
+                "Model '{}' {}: VARSIZED requires exactly one {} field but got {}",
+                name,
+                magic_enum::enum_name(role),
+                magic_enum::enum_name(role),
+                fields.size());
+        }
+
+        if (hasVarsized)
+        {
+            if (fields.size() != tensorShapes.size())
+            {
+                throw CannotLoadModel(
+                    "Model '{}' {}: declared {} varsized field(s) but has {} tensor(s)",
+                    name,
+                    magic_enum::enum_name(role),
+                    fields.size(),
+                    tensorShapes.size());
+            }
+        }
+        else if (hasFloat32)
+        {
+            if (tensorShapes.size() != 1)
+            {
+                throw CannotLoadModel(
+                    "Model '{}' {}: declared {} float field(s) but found multiple tensors",
+                    name,
+                    magic_enum::enum_name(role),
+                    fields.size());
+            }
+            const auto& tensorShape = tensorShapes.front();
+            const size_t elementCount = std::accumulate(tensorShape.begin(), tensorShape.end(), size_t{1}, std::multiplies<>());
+            if (fields.size() != elementCount)
+            {
+                throw CannotLoadModel(
+                    "Model '{}' {}: declared {} field(s) but tensor has {} element(s)",
+                    name,
+                    magic_enum::enum_name(role),
+                    fields.size(),
+                    elementCount);
+            }
+        }
+    };
+    validateSide(schema.inputs, imported->getInputShapes(), Role::Input);
+    validateSide(schema.outputs, {imported->getOutputShape()}, Role::Output);
+
+    return {std::move(name), std::move(path), std::move(*imported), std::move(schema)};
 }
 
 }

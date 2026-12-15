@@ -77,6 +77,7 @@
 #include <Util/Logger/Logger.hpp>
 #include <Util/SchemaFactory.hpp>
 #include <Watermark/TimeFunction.hpp>
+#include <Watermark/WatermarkGapThrottle.hpp>
 #include <WindowTypes/Measures/TimeCharacteristic.hpp>
 #include <WindowTypes/Types/TimeBasedWindowType.hpp>
 #include <ErrorHandling.hpp>
@@ -107,12 +108,12 @@ struct FieldNamesExtension
 /// and make mightContain() always true, i.e. pay the hash positions and skip nothing.
 std::optional<Nautilus::Interface::BloomFilterParams> createBloomFilterParams(const QueryExecutionConfiguration& conf)
 {
-    if (not conf.bloomFilterConfiguration.enableBloomFilter.getValue())
+    if (not conf.bloomFilterConfiguration.enableBloomFilter)
     {
         return std::nullopt;
     }
     return Nautilus::Interface::BloomFilterParams{
-        conf.bloomFilterConfiguration.expectedEntries.getValue(), conf.bloomFilterConfiguration.falsePositiveRate.getValue()};
+        conf.bloomFilterConfiguration.expectedEntries, conf.bloomFilterConfiguration.falsePositiveRate};
 }
 
 std::pair<std::vector<FieldNamesExtension>, std::vector<FieldNamesExtension>>
@@ -193,10 +194,12 @@ getJoinFieldExtensionsLeftRight(const LogicalOperator& leftChild, const LogicalO
             }
             else
             {
-                leftJoinNames.emplace_back(FieldNamesExtension{
-                    .oldField = leftField, .newField = QualifiedUnboundField{leftField.getLastName(), leftField.getDataType()}});
-                rightJoinNames.emplace_back(FieldNamesExtension{
-                    .oldField = rightField, .newField = QualifiedUnboundField{rightField.getLastName(), rightField.getDataType()}});
+                leftJoinNames.emplace_back(
+                    FieldNamesExtension{
+                        .oldField = leftField, .newField = QualifiedUnboundField{leftField.getLastName(), leftField.getDataType()}});
+                rightJoinNames.emplace_back(
+                    FieldNamesExtension{
+                        .oldField = rightField, .newField = QualifiedUnboundField{rightField.getLastName(), rightField.getDataType()}});
             }
         });
 
@@ -230,12 +233,13 @@ std::pair<Schema<QualifiedUnboundField, Ordered>, std::vector<std::shared_ptr<Ph
         const Schema<QualifiedUnboundField, Ordered> outputSchema(currentFields);
 
         /// Create a new map operator with the cast as its function
-        mapPhysicalOperators.emplace_back(std::make_shared<PhysicalOperatorWrapper>(
-            MapPhysicalOperator(newField.getFullyQualifiedName(), castedPhysicalFunction),
-            inputSchema,
-            outputSchema,
-            memoryLayoutType,
-            memoryLayoutType));
+        mapPhysicalOperators.emplace_back(
+            std::make_shared<PhysicalOperatorWrapper>(
+                MapPhysicalOperator(newField.getFullyQualifiedName(), castedPhysicalFunction),
+                inputSchema,
+                outputSchema,
+                memoryLayoutType,
+                memoryLayoutType));
     }
 
     return {Schema<QualifiedUnboundField, Ordered>{currentFields}, mapPhysicalOperators};
@@ -259,8 +263,8 @@ std::pair<ChainedHashMapConfig, std::vector<PhysicalFunction>> createChainedHash
         fieldKeyNames.emplace_back(fieldExtension.newField.getFullyQualifiedName());
     }
 
-    const auto pageSize = conf.pageSize.getValue();
-    const auto numberOfBuckets = conf.numberOfPartitions.getValue();
+    const auto pageSize = conf.pageSize;
+    const auto numberOfBuckets = conf.numberOfPartitions;
     const auto entrySize = sizeof(ChainedHashMapEntry) + keySize + valueSize;
 
     /// As we are using a paged vector for the value, we do not need to set the fieldNameValues for the chained hashmap
@@ -391,8 +395,12 @@ LoweringRuleResultSubgraph LowerToPhysicalHashJoin::apply(LogicalOperator logica
         std::unreachable();
     };
 
-    auto handler
-        = std::make_shared<HJOperatorHandler>(inputOriginIds, outputOriginId, std::move(sliceAndWindowStore), createTriggerStrategy());
+    auto handler = std::make_shared<HJOperatorHandler>(
+        inputOriginIds,
+        watermarkGapFor(conf.maxWatermarkGapInMs, {timeStampFieldLeft, timeStampFieldRight}),
+        outputOriginId,
+        std::move(sliceAndWindowStore),
+        createTriggerStrategy());
 
     /// Creating the left and right hash join build operator
     const HJBuildPhysicalOperator leftBuildOperator{
@@ -402,7 +410,8 @@ LoweringRuleResultSubgraph LowerToPhysicalHashJoin::apply(LogicalOperator logica
         leftTupleLayout,
         leftHashMapConfig,
         std::move(leftKeyFunctions),
-        std::move(sliceStoreRefLeft)};
+        std::move(sliceStoreRefLeft),
+        conf.tupleBufferInlining};
     const HJBuildPhysicalOperator rightBuildOperator{
         handlerId,
         JoinBuildSideType::Right,
@@ -410,7 +419,8 @@ LoweringRuleResultSubgraph LowerToPhysicalHashJoin::apply(LogicalOperator logica
         rightTupleLayout,
         rightHashMapConfig,
         std::move(rightKeyFunctions),
-        std::move(sliceStoreRefRight)};
+        std::move(sliceStoreRefRight),
+        conf.tupleBufferInlining};
 
     /// Creating the hash join probe — select inner or outer probe based on join type
     auto joinSchema = JoinSchema(newLeftInputSchema, newRightInputSchema, physicalOutputSchema);

@@ -29,7 +29,6 @@
 #include <vector>
 
 /// NOLINTNEXTLINE(misc-include-cleaner)
-#include <Configurations/Descriptor.hpp>
 #include <DataTypes/DataType.hpp>
 #include <DataTypes/UnboundField.hpp>
 #include <Functions/FieldAccessLogicalFunction.hpp>
@@ -133,7 +132,7 @@ void WindowedAggregationLogicalOperator::inferLocalSchema()
             using VectorType = std::vector<std::pair<TypedLogicalFunction<FieldAccessLogicalFunction>, std::optional<Identifier>>>;
             return visitingGroupingKey
                 | std::views::transform(
-                       [&](const auto& key) -> typename VectorType::value_type
+                       [&](const auto& key) -> VectorType::value_type
                        {
                            return std::make_pair(
                                key.first.withInferredDataType(inputSchema).template getAs<FieldAccessLogicalFunction>(), key.second);
@@ -423,12 +422,13 @@ WindowedAggregationLogicalOperator::getCharacteristic() const
 Reflected Reflector<TypedLogicalOperator<WindowedAggregationLogicalOperator>>::operator()(
     const TypedLogicalOperator<WindowedAggregationLogicalOperator>& op, const ReflectionContext& context) const
 {
-    return context.reflect(detail::ReflectedWindowAggregationLogicalOperator{
-        .operatorId = op.getId(),
-        .windowType = op->getWindowType(),
-        .groupingKeys = op->getGroupingKeysWithName(),
-        .aggregations = op->getWindowAggregation(),
-        .timestampField = op->getCharacteristic()});
+    return context.reflect(
+        detail::ReflectedWindowAggregationLogicalOperator{
+            .operatorId = op.getId(),
+            .windowType = op->getWindowType(),
+            .groupingKeys = op->getGroupingKeysWithName(),
+            .aggregations = op->getWindowAggregation(),
+            .timestampField = op->getCharacteristic()});
 }
 
 Unreflector<TypedLogicalOperator<WindowedAggregationLogicalOperator>>::Unreflector(ContextType plan) : plan(std::move(plan))

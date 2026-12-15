@@ -1,6 +1,6 @@
 {
   lib,
-  llvmPackages_19,
+  llvmPackages,
   fetchurl,
   cmake,
   ninja,
@@ -8,12 +8,11 @@
   python3,
   nlohmann_json,
   pugixml,
-  tbb,
   xbyak,
 }:
 
 let
-  llvm = llvmPackages_19;
+  llvm = llvmPackages;
   clangStdenv = llvm.stdenv;
   libcxxStdenv = llvm.libcxxStdenv;
 
@@ -40,7 +39,6 @@ let
       useLibcxx ? false,
       nlohmannJsonPkg ? nlohmann_json,
       pugixmlPkg ? pugixml,
-      tbbPkg ? tbb,
       xbyakPkg ? xbyak,
       compilerFlags ? [ ],
       linkerFlags ? [ ],
@@ -71,12 +69,17 @@ let
         ../../vcpkg/vcpkg-registry/ports/openvino/fix-clang19-stringify.patch
         ../../vcpkg/vcpkg-registry/ports/openvino/fix-libcxx.patch
         ../../vcpkg/vcpkg-registry/ports/openvino/fix-types-libcxx.patch
+        ../../vcpkg/vcpkg-registry/ports/openvino/multimap-first-entry.patch
+        ../../vcpkg/vcpkg-registry/ports/openvino/no-sigaltstack.patch
+        ../../vcpkg/vcpkg-registry/ports/openvino/onednn-acl-no-primitive-cache.patch
+        ../../vcpkg/vcpkg-registry/ports/openvino/vm-cache-topology.patch
       ];
 
       postPatch = ''
         rm -rf src/plugins/intel_cpu/thirdparty/onednn
         mkdir -p src/plugins/intel_cpu/thirdparty/onednn
         tar -xzf ${oneDnnCpuSrc} --strip-components=1 -C src/plugins/intel_cpu/thirdparty/onednn
+        patch -p1 -d src/plugins/intel_cpu/thirdparty/onednn < ${../../vcpkg/vcpkg-registry/ports/openvino/onednn-multimap-first-entry.patch}
 
         rm -rf src/plugins/intel_cpu/thirdparty/mlas
         mkdir -p src/plugins/intel_cpu/thirdparty/mlas
@@ -94,7 +97,6 @@ let
         [
           nlohmannJsonPkg
           pugixmlPkg
-          tbbPkg
           xbyakPkg
         ]
         ++ extraBuildInputs
@@ -103,7 +105,6 @@ let
       propagatedBuildInputs = [
         nlohmannJsonPkg
         pugixmlPkg
-        tbbPkg
         xbyakPkg
       ];
 
@@ -137,8 +138,7 @@ let
         "-DENABLE_PYTHON=OFF"
         "-DENABLE_SAMPLES=OFF"
         "-DENABLE_SYSTEM_PUGIXML=ON"
-        "-DENABLE_SYSTEM_TBB=ON"
-        "-DENABLE_TBBBIND_2_5=OFF"
+        "-DTHREADING=SEQ"
         "-DENABLE_TEMPLATE=OFF"
         "-DENABLE_TESTS=OFF"
         "-DBUILD_SHARED_LIBS=OFF"
@@ -167,7 +167,6 @@ let
         useLibcxx = false;
         nlohmannJsonPkg = nlohmann_json;
         pugixmlPkg = pugixml;
-        tbbPkg = tbb;
         xbyakPkg = xbyak;
         compilerFlags = [ ];
         linkerFlags = [ ];
@@ -184,7 +183,6 @@ let
         useLibcxx = arg.useLibcxx or false;
         nlohmannJsonPkg = arg.nlohmannJsonPkg or nlohmann_json;
         pugixmlPkg = arg.pugixmlPkg or pugixml;
-        tbbPkg = arg.tbbPkg or tbb;
         xbyakPkg = arg.xbyakPkg or xbyak;
         compilerFlags = arg.compilerFlags or [ ];
         linkerFlags = arg.linkerFlags or [ ];
@@ -195,7 +193,6 @@ let
         useLibcxx = false;
         nlohmannJsonPkg = nlohmann_json;
         pugixmlPkg = pugixml;
-        tbbPkg = tbb;
         xbyakPkg = xbyak;
         compilerFlags = [ ];
         linkerFlags = [ ];

@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <optional>
 #include <ostream>
 #include <string>
 
@@ -25,16 +26,17 @@ namespace NES
 {
 
 /// Identifies one case in a run's reports.
-/// A report line prints this rather than the file path, because one run may report many cases from the same file,
+/// A report line prints this rather than the file path, because one run may report many test cases from the same file,
 /// and a query with multiple configuration overrides runs once per alternative.
 struct TestCaseId
 {
     std::string originFile;
-    SystestQueryId queryIdInFile = INVALID<SystestQueryId>;
+    /// Absent for a whole-file entry, e.g., a file that failed to parse.
+    std::optional<SystestQueryId> queryIdInFile;
     ConfigurationOverride overrides;
 };
 
-/// Prints `file:N`, followed by ` [key=value, ...]` when the run has overrides.
+/// Prints `file:N`, or `file` alone without a query number, followed by ` [key=value, ...]` when the run has overrides.
 std::ostream& operator<<(std::ostream& os, const TestCaseId& id);
 
 }

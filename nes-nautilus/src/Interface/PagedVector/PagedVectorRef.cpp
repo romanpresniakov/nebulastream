@@ -57,20 +57,24 @@ uint64_t loadPageForEntryProxy(const TupleBuffer* pagedVectorBuffer, const uint6
 {
     const PagedVector pagedVector = PagedVector::load(*pagedVectorBuffer);
     PRECONDITION(pagedVector.getStatus() == PagedVector::VALID_PV, "Paged Vector must be valid for access.");
-    const auto pageIdx = pagedVector.getPageIndex(entryPos);
-    *outPageBuffer = pagedVectorBuffer->loadChildBuffer(ChildBufferIndex{static_cast<uint32_t>(pageIdx)});
-    uint64_t prevCumulativeSum = 0;
-    if (pageIdx > 0)
+    const auto inlineCapacity = pagedVector.getInlineCapacity();
+    if (entryPos < inlineCapacity)
     {
-        const auto prevPageBuffer = pagedVectorBuffer->loadChildBuffer(ChildBufferIndex{static_cast<uint32_t>(pageIdx - 1)});
-        prevCumulativeSum = PagedVector::Page::load(prevPageBuffer).getCumulativeSum();
+        /// The page is the main buffer itself for the records that are stored inline.
+        *outPageBuffer = *pagedVectorBuffer;
+        return entryPos;
     }
-    return entryPos - prevCumulativeSum;
+    const auto pageIdx = pagedVector.getPageIndex(entryPos);
+    *outPageBuffer = pagedVectorBuffer->loadChildBuffer(pagedVector.getPageChildIndex(pageIdx));
+    const uint64_t prevCumulativeSum = pageIdx > 0 ? pagedVector.getCumulativeSum(pageIdx - 1) : 0;
+    return (entryPos - inlineCapacity) - prevCumulativeSum;
 }
 
 /// Factory method that returns the lambda function to read a record from a given page. The pageBuffer argument is the capture variable of the page to read from.
 /// When the labda is invoked, its argument should be the memory address pointing at the beginning of a record in that page.
-auto makeVarSizedLoadFunction(const NautilusBuffer& pageBuffer)
+/// It captures a pointer, not the buffer: a captured buffer is a TupleBuffer copy, which costs a retain and a release in the generated
+/// code for every record read. The caller keeps the page alive while the record is read.
+auto makeVarSizedLoadFunction(const nautilus::val<const TupleBuffer*>& pageBuffer)
 {
     /// NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks,bugprone-exception-escape)
     return [pageBuffer](const nautilus::val<int8_t*>& fieldSlot) -> std::pair<nautilus::val<int8_t*>, nautilus::val<uint64_t>>
@@ -78,18 +82,21 @@ auto makeVarSizedLoadFunction(const NautilusBuffer& pageBuffer)
         auto variableSizedAccess = static_cast<nautilus::val<VariableSizedAccess*>>(fieldSlot);
         auto varSizedPtr = invoke(
             {.modRefInfo = nautilus::ModRefInfo::Ref, .willReturn = true, .noUnwind = true},
-            +[](TupleBuffer* pageBuffer, const VariableSizedAccess* access) -> int8_t*
+            +[](const TupleBuffer* pageBuffer, const VariableSizedAccess* access) -> int8_t*
             {
                 INVARIANT(pageBuffer != nullptr, "Page buffer MUST NOT be null");
                 INVARIANT(access != nullptr, "VariableSizedAccess MUST NOT be null");
-                auto varSizedPage = pageBuffer->loadChildBuffer(access->getIndex());
-                /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): TupleBuffer hands out int8_t spans by design.
-                return reinterpret_cast<int8_t*>(varSizedPage /// NOLINT(clang-analyzer-cplusplus.NewDeleteLeaks)
-                                                     .getAvailableMemoryArea<>()
-                                                     .subspan(access->getOffset().getRawOffset())
-                                                     .data());
+                /// The page holds the child buffer, so the pointer stays valid while the page is alive, without taking a reference.
+                return pageBuffer->withChildBuffer(
+                    access->getIndex(),
+                    [access](const TupleBufferView varSizedPage)
+                    {
+                        /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): TupleBuffer hands out int8_t spans by design.
+                        return reinterpret_cast<int8_t*>(
+                            varSizedPage.getAvailableMemoryArea<>().subspan(access->getOffset().getRawOffset()).data());
+                    });
             },
-            pageBuffer.asArg(),
+            pageBuffer,
             variableSizedAccess);
         auto varSizedDataLength = invoke(
             {.modRefInfo = nautilus::ModRefInfo::Ref, .willReturn = true, .noUnwind = true},
@@ -108,10 +115,11 @@ auto makeVarSizedLoadFunction(const NautilusBuffer& pageBuffer)
 /// When the lambda is invoked, its arguments should be the memory pointing to the start where the record will be written to and the record's size.
 auto makeVarSizedAllocFunction(const NautilusBuffer& lastPageBuffer, const nautilus::val<AbstractBufferProvider*>& bufferProvider)
 {
+    /// The lambda captures a non-const copy of the page buffer, as it stores new var-sized buffers as its children.
     return /// NOLINT(clang-analyzer-cplusplus.NewDeleteLeaks)
         /// NOLINTNEXTLINE(bugprone-exception-escape): nautilus::invoke ignores the lambda's exception spec; INVARIANT may throw on bad input.
-        [lastPageBuffer,
-         bufferProvider](const nautilus::val<int8_t*>& fieldSlot, const nautilus::val<uint64_t>& allocationSize) -> nautilus::val<int8_t*>
+        [lastPageBuffer = NautilusBuffer{lastPageBuffer}, bufferProvider](
+            const nautilus::val<int8_t*>& fieldSlot, const nautilus::val<uint64_t>& allocationSize) mutable -> nautilus::val<int8_t*>
     {
         return invoke( /// NOLINT(clang-analyzer-cplusplus.NewDeleteLeaks)
             +[](TupleBuffer* pageBuffer, AbstractBufferProvider* bufferProvider, int8_t* fieldSlot, uint64_t allocationSize) -> int8_t*
@@ -245,9 +253,14 @@ void PagedVectorRef::pushBack(const Record& record, const nautilus::val<Abstract
             PagedVector pagedVector = PagedVector::load(*pagedVectorBuffer);
             PRECONDITION(pagedVector.getStatus() == PagedVector::VALID_PV, "Paged Vector must be valid for push_back.");
             pagedVector.appendPageIfFull(bufferProvider);
+            if (pagedVector.getTotalNumberOfRecords() < pagedVector.getInlineCapacity())
+            {
+                /// The record is stored in the main buffer
+                *currentPage = *pagedVectorBuffer;
+                return;
+            }
             auto numPages = pagedVector.getNumberOfPages();
-            const ChildBufferIndex lastPageIndex{static_cast<uint32_t>(numPages - 1)};
-            *currentPage = pagedVectorBuffer->loadChildBuffer(lastPageIndex);
+            *currentPage = pagedVectorBuffer->loadChildBuffer(pagedVector.getPageChildIndex(numPages - 1));
         },
         pagedVectorBuffer.asArg(),
         bufferProvider,
@@ -259,14 +272,11 @@ void PagedVectorRef::pushBack(const Record& record, const nautilus::val<Abstract
         {
             const PagedVector pagedVector = PagedVector::load(*pagedVectorBuffer);
             const auto totalTuplesNum = pagedVector.getTotalNumberOfRecords();
-            /// compute index WITHIN the last page
-            const uint64_t indexWithinPage = totalTuplesNum % pagedVector.getPageCapacity();
-            /// get base address of the page
-            const auto pageBufferAddress = lastPageBuffer->getAvailableMemoryArea<>();
-            auto* base = std::to_address(pageBufferAddress.begin());
-            /// Compute offset safely
-            const uint64_t offset = PagedVector::Page::getHeaderSize() + (pagedVector.getTupleSize() * indexWithinPage);
-            return std::next(std::bit_cast<int8_t*>(base), static_cast<std::ptrdiff_t>(offset));
+            const auto inlineCapacity = pagedVector.getInlineCapacity();
+            /// compute index WITHIN the last page, or within the main buffer for the inline records
+            const uint64_t indexWithinPage
+                = totalTuplesNum < inlineCapacity ? totalTuplesNum : (totalTuplesNum - inlineCapacity) % pagedVector.getPageCapacity();
+            return pagedVector.getRecordAddress(*lastPageBuffer, indexWithinPage);
         },
         pagedVectorBuffer.asArg(),
         lastPageBuffer.asArg());
@@ -274,7 +284,12 @@ void PagedVectorRef::pushBack(const Record& record, const nautilus::val<Abstract
     tupleLayout->writeRecord(record, recordAddress, makeVarSizedAllocFunction(lastPageBuffer, bufferProvider));
     /// increase the entry count in the page
     nautilus::invoke(
-        +[](TupleBuffer* lastPageBuffer) { lastPageBuffer->setNumberOfTuples(lastPageBuffer->getNumberOfTuples() + 1); },
+        +[](TupleBuffer* pagedVectorBuffer, TupleBuffer* lastPageBuffer)
+        {
+            lastPageBuffer->setNumberOfTuples(lastPageBuffer->getNumberOfTuples() + 1);
+            PagedVector::load(*pagedVectorBuffer).incrementNumberOfRecords();
+        },
+        pagedVectorBuffer.asArg(),
         lastPageBuffer.asArg());
 }
 
@@ -288,16 +303,13 @@ Record PagedVectorRef::at(const nautilus::val<uint64_t>& entryPos) const
         +[](const TupleBuffer* pagedVectorBuffer, TupleBuffer* pageBuffer, const uint64_t entryBufferPos) -> int8_t*
         {
             const PagedVector pagedVector = PagedVector::load(*pagedVectorBuffer);
-            const auto pageBufferAddress = pageBuffer->getAvailableMemoryArea<>();
-            auto* base = std::to_address(pageBufferAddress.begin());
-            const auto offset = PagedVector::Page::getHeaderSize() + (pagedVector.getTupleSize() * entryBufferPos);
-            return std::next(std::bit_cast<int8_t*>(base), static_cast<std::ptrdiff_t>(offset));
+            return pagedVector.getRecordAddress(*pageBuffer, entryBufferPos);
         },
         pagedVectorBuffer.asArg(),
         pageBuffer.asArg(),
         entryBufferPos);
 
-    return tupleLayout->readRecord(recordAddress, makeVarSizedLoadFunction(pageBuffer));
+    return tupleLayout->readRecord(recordAddress, makeVarSizedLoadFunction(std::as_const(pageBuffer).asArg()));
 }
 
 PagedVectorRefIter PagedVectorRef::begin() const
@@ -307,7 +319,10 @@ PagedVectorRefIter PagedVectorRef::begin() const
         return PagedVectorRefIter(*this, tupleLayout, OwnedNautilusBuffer{}, 0, 0);
     }
 
-    return PagedVectorRefIter(*this, tupleLayout, pagedVectorBuffer.getChild(0), 0, 0);
+    /// The first page is the main buffer if the paged vector has an inline page.
+    OwnedNautilusBuffer firstPage;
+    invoke(loadPageForEntryProxy, pagedVectorBuffer.asArg(), nautilus::val<uint64_t>(0), firstPage.asArg());
+    return PagedVectorRefIter(*this, tupleLayout, std::move(firstPage), 0, 0);
 }
 
 PagedVectorRefIterSentinel PagedVectorRef::end() const
@@ -338,17 +353,13 @@ Record PagedVectorRefIter::operator*() const
         +[](const TupleBuffer* pagedVectorBuffer, TupleBuffer* pageBuffer, uint64_t entryBufferPos) -> int8_t*
         {
             const PagedVector pagedVector = PagedVector::load(*pagedVectorBuffer);
-            const auto pageBufferAddress = pageBuffer->getAvailableMemoryArea<>();
-            /// get record address
-            auto* base = std::to_address(pageBufferAddress.begin());
-            const auto offset = PagedVector::Page::getHeaderSize() + (pagedVector.getTupleSize() * entryBufferPos);
-            return std::next(std::bit_cast<int8_t*>(base), static_cast<std::ptrdiff_t>(offset));
+            return pagedVector.getRecordAddress(*pageBuffer, entryBufferPos);
         },
         pagedVector.pagedVectorBuffer.asArg(),
         curPage.asArg(),
         posOnPage);
     /// Read the record from the address using the lambda method from the factory
-    return tupleLayout->readRecord(recordAddress, makeVarSizedLoadFunction(curPage));
+    return tupleLayout->readRecord(recordAddress, makeVarSizedLoadFunction(std::as_const(curPage).asArg()));
 }
 
 PagedVectorRefIter& PagedVectorRefIter::operator++()

@@ -14,18 +14,21 @@
 #include <Util/Logger/impl/NesLogger.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 #include <Identifiers/NESStrongTypeFormat.hpp>
 #include <Util/Logger/LogLevel.hpp>
+#include <Util/Logger/Logger.hpp>
 #include <spdlog/async.h>
 #include <spdlog/common.h>
 #include <spdlog/details/periodic_worker.h>
 #include <spdlog/logger.h>
 #include <spdlog/pattern_formatter.h>
 #include <spdlog/sinks/basic_file_sink.h>
+#include <spdlog/sinks/rotating_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <Thread.hpp>
 
@@ -47,14 +50,15 @@ class ThreadNameFlag final : public spdlog::custom_flag_formatter
 public:
     void format(const spdlog::details::log_msg&, const std::tm&, spdlog::memory_buf_t& dest) override
     {
-        const auto id = NES::Thread::getThisThreadName();
+        const auto& id = NES::Thread::getThisThreadName();
         dest.append(id.data(), id.data() + id.size());
     }
 
     [[nodiscard]] std::unique_ptr<custom_flag_formatter> clone() const override { return spdlog::details::make_unique<ThreadNameFlag>(); }
 };
 
-extern void initialize_logging(std::shared_ptr<spdlog::logger> logger);
+extern void initialize_logging(std::shared_ptr<spdlog::logger> logger, uint8_t compiledLevel);
+extern void change_log_level(uint8_t spdlogLevel);
 
 namespace NES
 {
@@ -126,7 +130,9 @@ Logger::Logger(const std::string& logFileName, const LogLevel level, const bool 
         sinks.push_back(consoleSink);
     }
 
-    auto fileSink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(logFileName, true);
+    static constexpr size_t MAX_LOG_FILE_SIZE_BYTES = 50 * 1024 * 1024;
+    static constexpr size_t MAX_ROTATED_LOG_FILES = 3;
+    auto fileSink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(logFileName, MAX_LOG_FILE_SIZE_BYTES, MAX_ROTATED_LOG_FILES);
     fileSink->set_level(spdlogLevel);
     auto formatter = std::make_unique<spdlog::pattern_formatter>();
     formatter->add_flag<HostFlag>('*');
@@ -139,12 +145,13 @@ Logger::Logger(const std::string& logFileName, const LogLevel level, const bool 
 
     impl->flush_on(spdlog::level::err);
 
-    changeLogLevel(level);
-
     flusher = std::make_unique<spdlog::details::periodic_worker>([this]() { impl->flush(); }, std::chrono::seconds(1));
 
     /// Enable rust logger
-    initialize_logging(impl);
+    initialize_logging(impl, static_cast<uint8_t>(toSpdlogLevel(static_cast<LogLevel>(NES_COMPILE_TIME_LOG_LEVEL))));
+
+    /// The Rust logger must be initialized first, otherwise it does not receive this level.
+    changeLogLevel(level);
 }
 
 Logger::Logger() : impl(detail::createEmptyLogger())
@@ -188,6 +195,7 @@ void Logger::changeLogLevel(LogLevel newLevel)
         sink->set_level(spdNewLogLevel);
     }
     impl->set_level(spdNewLogLevel);
+    change_log_level(static_cast<uint8_t>(spdNewLogLevel));
     std::swap(newLevel, currentLogLevel);
 }
 

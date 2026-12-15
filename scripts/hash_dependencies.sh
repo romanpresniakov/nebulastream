@@ -38,6 +38,10 @@ HASH_PATHS=(
   scripts/hash_dependencies.sh
   Cargo.toml
   Cargo.lock
+  # The development image ships the Python dependencies. uv.lock records the requirements of the workspace members
+  # (nes-plugins/*/*/conn-test/pyproject.toml), so their manifests are not hashed.
+  pyproject.toml
+  uv.lock
 )
 
 # Find all files, convert CRLF to LF on-the-fly, then hash

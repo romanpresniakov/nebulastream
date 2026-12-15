@@ -69,12 +69,16 @@ EXCEPTION(UnknownModelName, 2040, "unknown model name")
 EXCEPTION(ModelAlreadyExists, 2041, "model already exists")
 EXCEPTION(CannotLoadModel, 2042, "cannot load model")
 EXCEPTION(CannotLoadPlugin, 2043, "cannot load plugin")
+EXCEPTION(UnknownValueSerializerType, 2044, "unknown value serializer type")
+EXCEPTION(UnknownValueDeserializerType, 2045, "unknown value deserializer type")
 
 /// 23XX Distributed
 EXCEPTION(PlacementFailure, 2300, "placement failure")
 EXCEPTION(InvalidTopology, 2301, "invalid topology")
 EXCEPTION(UnknownWorker, 2302, "unknown worker")
 EXCEPTION(DistributedFailure, 2303, "distributed failure")
+EXCEPTION(WorkerUnreachable, 2304, "worker could not be reached")
+EXCEPTION(WorkerAlreadyExists, 2305, "worker already exists")
 
 /// 3XXX Errors during query runtime
 EXCEPTION(BufferAllocationFailure, 3000, "buffer allocation failure")
@@ -86,6 +90,7 @@ EXCEPTION(TuplesTooLargeForPipelineBufferSize, 3005, "tuples too large for pipel
 EXCEPTION(InferenceRuntimeFailure, 3006, "inference runtime failure")
 EXCEPTION(ArithmeticalError, 3013, "arithmetical error")
 EXCEPTION(WindowingError, 3014, "windowing error")
+EXCEPTION(IOError, 3015, "I/O error")
 
 /// 4XXX Errors interpreting data stream, sources and sinks
 EXCEPTION(CannotFormatSourceData, 4000, "cannot format source data")
@@ -93,6 +98,8 @@ EXCEPTION(RunningRoutineFailure, 4001, "error in running routine of SourceThread
 EXCEPTION(CannotOpenSource, 4002, "failed to open a source")
 EXCEPTION(FormattingError, 4003, "error during formatting")
 EXCEPTION(CannotOpenSink, 4004, "failed to open a sink")
+EXCEPTION(CannotWriteToSink, 4005, "failed to write to a sink")
+EXCEPTION(CannotReadFromSource, 4006, "failed to read from a source")
 
 /// 5XXX API errors
 EXCEPTION(QueryNotFound, 5000, "query is not registered")
@@ -100,6 +107,12 @@ EXCEPTION(QueryStartFailed, 5002, "query start call failed")
 EXCEPTION(QueryStopFailed, 5003, "query stop call failed")
 EXCEPTION(QueryUnregistrationFailed, 5004, "query unregistration call failed")
 EXCEPTION(QueryStatusFailed, 5005, "query status call failed")
+EXCEPTION(QueryWaitTimeout, 5006, "timed out waiting for a query to reach the requested state")
+EXCEPTION(QueryWaitCancelled, 5007, "the wait for a query was cancelled")
+
+/// 6XXX Errors reading or writing the coordinator's catalog
+EXCEPTION(CatalogUnavailable, 6000, "catalog is unavailable")
+EXCEPTION(CatalogWriteRejected, 6001, "catalog rejected the write")
 
 /// 9XXX Internal errors (e.g. bugs)
 EXCEPTION(FunctionNotImplemented, 9000, "function not implemented")

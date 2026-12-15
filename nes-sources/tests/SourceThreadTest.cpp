@@ -21,8 +21,10 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <ostream>
 #include <ranges>
 #include <source_location>
+#include <stop_token>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -41,6 +43,7 @@
 #include <folly/Synchronized.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <BackpressureManager.hpp>
 #include <BaseUnitTest.hpp>
 #include <SourceThread.hpp>
 #include <TestSource.hpp>
@@ -60,6 +63,37 @@ constexpr uint32_t NUMBER_OF_POOLED_BUFFERS = 1024;
 constexpr NES::BufferAlignment BUFFER_ALIGNMENT{64};
 constexpr double UNPOOLED_MEMORY_FRACTION = 0.9;
 constexpr size_t TOTAL_MEMORY_IN_BYTES = 10 * static_cast<size_t>(NUMBER_OF_POOLED_BUFFERS) * POOLED_BUFFER_SIZE;
+
+class MetadataSource final : public Source
+{
+public:
+    explicit MetadataSource(Timestamp watermark) : watermark(watermark) { }
+
+    void open(std::shared_ptr<AbstractBufferProvider>) override { }
+
+    void close() override { }
+
+    FillTupleBufferResult fillTupleBuffer(TupleBuffer& buffer, const std::stop_token&) override
+    {
+        if (emitted)
+        {
+            return FillTupleBufferResult::eos();
+        }
+        emitted = true;
+        buffer.setSequenceNumber(SequenceNumber{42});
+        buffer.setWatermark(watermark);
+        return FillTupleBufferResult::withBytes(0);
+    }
+
+    [[nodiscard]] bool addsMetadata() const override { return true; }
+
+protected:
+    [[nodiscard]] std::ostream& toString(std::ostream& str) const override { return str << "MetadataSource"; }
+
+private:
+    Timestamp watermark;
+    bool emitted = false;
+};
 
 }
 
@@ -177,6 +211,88 @@ void verify_number_of_emits(
     EXPECT_THAT(sequenceNumbers, ::testing::ContainerEq(expected));
 }
 
+/// The final watermark is the last data buffer, directly before the EoS.
+void verify_final_watermark(RecordingEmitFunction& recorder)
+{
+    const auto events = recorder.recordedEmits.lock();
+    ASSERT_GE(events->size(), 2U);
+    const auto& event = events->at(events->size() - 2);
+    const auto* data = std::get_if<SourceReturnType::Data>(&event);
+    ASSERT_NE(data, nullptr);
+    EXPECT_EQ(data->buffer.getNumberOfTuples(), 0);
+    EXPECT_EQ(data->buffer.getWatermark().getRawValue(), Timestamp::INFINITE_VALUE);
+}
+
+TEST_F(SourceThreadTest, CompletesAlreadyInfiniteMetadataSource)
+{
+    auto bm = BufferManager::create(
+        TOTAL_MEMORY_IN_BYTES,
+        UNPOOLED_MEMORY_FRACTION,
+        BUFFER_ALIGNMENT,
+        POOLED_BUFFER_SIZE,
+        std::make_shared<NesDefaultMemoryAllocator>());
+    const BackpressureManager backpressure({INITIAL<OriginId>}, {});
+    auto backpressureListener = backpressure.getListener(INITIAL<OriginId>);
+    RecordingEmitFunction recorder(*bm);
+    SourceThread sourceThread(
+        std::move(backpressureListener), INITIAL<OriginId>, bm, std::make_unique<MetadataSource>(Timestamp{Timestamp::INFINITE_VALUE}));
+    verify_non_blocking_start(
+        sourceThread,
+        [&](const OriginId originId, SourceReturnType::SourceReturnType ret, const std::stop_token&)
+        {
+            recorder(originId, std::move(ret));
+            return SourceReturnType::EmitResult::SUCCESS;
+        });
+    wait_for_emits(recorder, 3);
+    verify_non_blocking_stop(sourceThread);
+
+    const auto events = recorder.recordedEmits.lock();
+    ASSERT_EQ(events->size(), 3);
+    const auto* data = std::get_if<SourceReturnType::Data>(&events->at(0));
+    const auto* finalWatermark = std::get_if<SourceReturnType::Data>(&events->at(1));
+    ASSERT_NE(data, nullptr);
+    ASSERT_NE(finalWatermark, nullptr);
+    EXPECT_EQ(data->buffer.getSequenceNumber(), SequenceNumber{42});
+    EXPECT_EQ(data->buffer.getWatermark(), Timestamp{Timestamp::INFINITE_VALUE});
+    EXPECT_EQ(finalWatermark->buffer.getSequenceNumber(), SequenceNumber{43});
+    EXPECT_EQ(finalWatermark->buffer.getWatermark(), Timestamp{Timestamp::INFINITE_VALUE});
+    EXPECT_TRUE(std::holds_alternative<SourceReturnType::EoS>(events->at(2)));
+}
+
+TEST_F(SourceThreadTest, CompletesFiniteMetadataSourceWithNextSequenceNumber)
+{
+    auto bm = BufferManager::create(
+        TOTAL_MEMORY_IN_BYTES,
+        UNPOOLED_MEMORY_FRACTION,
+        BUFFER_ALIGNMENT,
+        POOLED_BUFFER_SIZE,
+        std::make_shared<NesDefaultMemoryAllocator>());
+    const BackpressureManager backpressure({INITIAL<OriginId>}, {});
+    auto backpressureListener = backpressure.getListener(INITIAL<OriginId>);
+    RecordingEmitFunction recorder(*bm);
+    SourceThread sourceThread(std::move(backpressureListener), INITIAL<OriginId>, bm, std::make_unique<MetadataSource>(Timestamp{5000}));
+    verify_non_blocking_start(
+        sourceThread,
+        [&](const OriginId originId, SourceReturnType::SourceReturnType ret, const std::stop_token&)
+        {
+            recorder(originId, std::move(ret));
+            return SourceReturnType::EmitResult::SUCCESS;
+        });
+    wait_for_emits(recorder, 3);
+    verify_non_blocking_stop(sourceThread);
+
+    const auto events = recorder.recordedEmits.lock();
+    ASSERT_EQ(events->size(), 3);
+    const auto* data = std::get_if<SourceReturnType::Data>(&events->at(0));
+    const auto* finalWatermark = std::get_if<SourceReturnType::Data>(&events->at(1));
+    ASSERT_NE(data, nullptr);
+    ASSERT_NE(finalWatermark, nullptr);
+    EXPECT_EQ(data->buffer.getSequenceNumber(), SequenceNumber{42});
+    EXPECT_EQ(finalWatermark->buffer.getSequenceNumber(), SequenceNumber{43});
+    EXPECT_EQ(finalWatermark->buffer.getWatermark(), Timestamp{Timestamp::INFINITE_VALUE});
+    EXPECT_TRUE(std::holds_alternative<SourceReturnType::EoS>(events->at(2)));
+}
+
 /// Internal Stop by destroying the SourceThread
 TEST_F(SourceThreadTest, DestructionOfStartedSourceThread)
 {
@@ -186,7 +302,8 @@ TEST_F(SourceThreadTest, DestructionOfStartedSourceThread)
         BUFFER_ALIGNMENT,
         POOLED_BUFFER_SIZE,
         std::make_shared<NesDefaultMemoryAllocator>());
-    auto [backpressureController, backpressureListener] = createBackpressureChannel();
+    const BackpressureManager backpressure({INITIAL<OriginId>}, {});
+    auto backpressureListener = backpressure.getListener(INITIAL<OriginId>);
     RecordingEmitFunction recorder(*bm);
     auto control = std::make_shared<TestSourceControl>();
     {
@@ -219,7 +336,8 @@ TEST_F(SourceThreadTest, NoOpDestruction)
         BUFFER_ALIGNMENT,
         POOLED_BUFFER_SIZE,
         std::make_shared<NesDefaultMemoryAllocator>());
-    auto [backpressureController, backpressureListener] = createBackpressureChannel();
+    const BackpressureManager backpressure({INITIAL<OriginId>}, {});
+    auto backpressureListener = backpressure.getListener(INITIAL<OriginId>);
     RecordingEmitFunction recorder(*bm);
     auto control = std::make_shared<TestSourceControl>();
     {
@@ -241,7 +359,8 @@ TEST_F(SourceThreadTest, FailureDuringRunning)
         BUFFER_ALIGNMENT,
         POOLED_BUFFER_SIZE,
         std::make_shared<NesDefaultMemoryAllocator>());
-    auto [backpressureController, backpressureListener] = createBackpressureChannel();
+    const BackpressureManager backpressure({INITIAL<OriginId>}, {});
+    auto backpressureListener = backpressure.getListener(INITIAL<OriginId>);
     RecordingEmitFunction recorder(*bm);
     auto control = std::make_shared<TestSourceControl>();
     control->injectData(std::vector{DEFAULT_BUFFER_SIZE, std::byte(0)}, DEFAULT_NUMBER_OF_TUPLES_IN_BUFFER);
@@ -275,7 +394,8 @@ TEST_F(SourceThreadTest, FailureDuringOpen)
         BUFFER_ALIGNMENT,
         POOLED_BUFFER_SIZE,
         std::make_shared<NesDefaultMemoryAllocator>());
-    auto [backpressureController, backpressureListener] = createBackpressureChannel();
+    const BackpressureManager backpressure({INITIAL<OriginId>}, {});
+    auto backpressureListener = backpressure.getListener(INITIAL<OriginId>);
     RecordingEmitFunction recorder(*bm);
     auto control = std::make_shared<TestSourceControl>();
     control->failDuringOpen(std::chrono::milliseconds(0));
@@ -307,7 +427,8 @@ TEST_F(SourceThreadTest, SimpleCaseWithInternalStop)
         BUFFER_ALIGNMENT,
         POOLED_BUFFER_SIZE,
         std::make_shared<NesDefaultMemoryAllocator>());
-    auto [backpressureController, backpressureListener] = createBackpressureChannel();
+    const BackpressureManager backpressure({INITIAL<OriginId>}, {});
+    auto backpressureListener = backpressure.getListener(INITIAL<OriginId>);
     RecordingEmitFunction recorder(*bm);
     auto control = std::make_shared<TestSourceControl>();
     control->injectData(std::vector{DEFAULT_BUFFER_SIZE, std::byte(0)}, DEFAULT_NUMBER_OF_TUPLES_IN_BUFFER);
@@ -342,7 +463,8 @@ TEST_F(SourceThreadTest, EoSFromSourceWithStop)
         POOLED_BUFFER_SIZE,
         std::make_shared<NesDefaultMemoryAllocator>());
     RecordingEmitFunction recorder(*bm);
-    auto [backpressureController, backpressureListener] = createBackpressureChannel();
+    const BackpressureManager backpressure({INITIAL<OriginId>}, {});
+    auto backpressureListener = backpressure.getListener(INITIAL<OriginId>);
     auto control = std::make_shared<TestSourceControl>();
     control->injectData(std::vector{DEFAULT_BUFFER_SIZE, std::byte(0)}, DEFAULT_NUMBER_OF_TUPLES_IN_BUFFER);
     control->injectData(std::vector{DEFAULT_BUFFER_SIZE, std::byte(0)}, DEFAULT_NUMBER_OF_TUPLES_IN_BUFFER);
@@ -358,12 +480,13 @@ TEST_F(SourceThreadTest, EoSFromSourceWithStop)
             });
         wait_for_emits(recorder, 3);
         control->injectEoS();
-        wait_for_emits(recorder, 4);
+        wait_for_emits(recorder, 5);
         verify_non_blocking_stop(sourceThread);
     }
 
-    verify_number_of_emits(recorder, 4);
+    verify_number_of_emits(recorder, 5);
     verify_last_event<SourceReturnType::EoS>(recorder);
+    verify_final_watermark(recorder);
     EXPECT_TRUE(control->wasOpened());
     EXPECT_TRUE(control->wasClosed());
     EXPECT_TRUE(control->wasDestroyed());
@@ -378,8 +501,10 @@ TEST_F(SourceThreadTest, ApplyBackbressure)
         POOLED_BUFFER_SIZE,
         std::make_shared<NesDefaultMemoryAllocator>());
     RecordingEmitFunction recorder(*bm);
-    auto [backpressureController, backpressureListener] = createBackpressureChannel();
-    backpressureController.applyPressure();
+    const BackpressureManager backpressure({INITIAL<OriginId>}, {});
+    auto backpressureListener = backpressure.getListener(INITIAL<OriginId>);
+    auto backpressureVoter = backpressure.newExternalVoter();
+    backpressureVoter.applyBackpressureToAll();
     auto control = std::make_shared<TestSourceControl>();
     control->injectData(std::vector{DEFAULT_BUFFER_SIZE, std::byte(0)}, DEFAULT_NUMBER_OF_TUPLES_IN_BUFFER);
     control->injectData(std::vector{DEFAULT_BUFFER_SIZE, std::byte(0)}, DEFAULT_NUMBER_OF_TUPLES_IN_BUFFER);
@@ -398,13 +523,14 @@ TEST_F(SourceThreadTest, ApplyBackbressure)
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         EXPECT_FALSE(control->wasClosed());
         wait_for_emits(recorder, 0);
-        backpressureController.releasePressure();
-        wait_for_emits(recorder, 4);
+        backpressureVoter.releaseBackpressureToAll();
+        wait_for_emits(recorder, 5);
         verify_non_blocking_stop(sourceThread);
     }
 
-    verify_number_of_emits(recorder, 4);
+    verify_number_of_emits(recorder, 5);
     verify_last_event<SourceReturnType::EoS>(recorder);
+    verify_final_watermark(recorder);
     EXPECT_TRUE(control->wasOpened());
     EXPECT_TRUE(control->wasClosed());
     EXPECT_TRUE(control->wasDestroyed());
@@ -419,8 +545,10 @@ TEST_F(SourceThreadTest, StopDuringBackpressure)
         POOLED_BUFFER_SIZE,
         std::make_shared<NesDefaultMemoryAllocator>());
     RecordingEmitFunction recorder(*bm);
-    auto [backpressureController, ingestion] = createBackpressureChannel();
-    backpressureController.applyPressure();
+    const BackpressureManager backpressure({INITIAL<OriginId>}, {});
+    auto ingestion = backpressure.getListener(INITIAL<OriginId>);
+    auto backpressureVoter = backpressure.newExternalVoter();
+    backpressureVoter.applyBackpressureToAll();
     auto control = std::make_shared<TestSourceControl>();
     control->injectData(std::vector{DEFAULT_BUFFER_SIZE, std::byte(0)}, DEFAULT_NUMBER_OF_TUPLES_IN_BUFFER);
     control->injectData(std::vector{DEFAULT_BUFFER_SIZE, std::byte(0)}, DEFAULT_NUMBER_OF_TUPLES_IN_BUFFER);
@@ -442,7 +570,7 @@ TEST_F(SourceThreadTest, StopDuringBackpressure)
         verify_non_blocking_stop(sourceThread);
     }
 
-    verify_number_of_emits(recorder, 0);
+    verify_no_events(recorder);
     EXPECT_TRUE(control->wasOpened());
     EXPECT_TRUE(control->wasClosed());
     EXPECT_TRUE(control->wasDestroyed());

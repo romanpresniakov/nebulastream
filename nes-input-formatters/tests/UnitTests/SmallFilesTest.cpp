@@ -29,7 +29,7 @@
 #include <utility>
 #include <vector>
 
-#include <Configuration/WorkerConfiguration.hpp>
+#include <Configurations/Util.hpp>
 #include <DataTypes/UnboundField.hpp>
 #include <DataTypes/UnboundSchema.hpp>
 #include <Identifiers/Identifier.hpp>
@@ -40,7 +40,6 @@
 #include <Runtime/TupleBuffer.hpp>
 #include <Schema/Schema.hpp>
 #include <Schema/SchemaFwd.hpp>
-#include <Sources/SourceCatalog.hpp>
 #include <Sources/SourceHandle.hpp>
 #include <Sources/SourceReturnType.hpp>
 #include <Util/Logger/LogLevel.hpp>
@@ -51,7 +50,7 @@
 #include <ErrorHandling.hpp>
 #include <FileUtil.hpp>
 #include <InputFormatterTestUtil.hpp>
-#include <InputFormatterValidationProvider.hpp>
+#include <QueryExecutionConfiguration.hpp>
 #include <TestTaskQueue.hpp>
 
 namespace
@@ -126,7 +125,6 @@ class SmallFilesTest : public Testing::BaseUnitTest
                 "radiation_level",
                 "orbital_velocity"}}}};
 
-    SourceCatalog sourceCatalog;
 
 public:
     static void SetUpTestCase()
@@ -186,7 +184,7 @@ public:
     size_t getNumberOfExpectedBuffers(
         const TestConfig& testConfig, const std::filesystem::path& testFilePath, USED_IN_DEBUG const size_t sizeOfSchemaInBytes) const
     {
-        const auto sizeOfFormattedBuffers = WorkerConfiguration().defaultQueryExecution.operatorBufferSize.getValue();
+        const auto sizeOfFormattedBuffers = defaultConfiguration<QueryExecutionConfiguration>().operatorBufferSize;
         PRECONDITION(
             sizeOfFormattedBuffers >= sizeOfSchemaInBytes, "The formatted buffer must be large enough to hold at least one tuple.");
 
@@ -216,8 +214,9 @@ public:
                 "Could not find file test file: {}.<file_ending_of_{}>", testDirPath / currentTestFile.fileName, fileEnding);
         }(currentTestFile, testDirPath, testConfig.fileEnding);
 
-        const auto sizeOfFormattedBuffers = WorkerConfiguration().defaultQueryExecution.operatorBufferSize.getValue();
-        const auto numberOfExpectedRawBuffers = getNumberOfExpectedBuffers(testConfig, testFilePath, getSizeInBytes(schema));
+        const auto sizeOfFormattedBuffers = defaultConfiguration<QueryExecutionConfiguration>().operatorBufferSize;
+        /// The source emits one zero-byte buffer to advance the watermark after its file buffers.
+        const auto numberOfExpectedRawBuffers = getNumberOfExpectedBuffers(testConfig, testFilePath, getSizeInBytes(schema)) + 1;
         rawBuffers.reserve(numberOfExpectedRawBuffers);
 
         /// Create file source, start it using the emit function, and wait for the file source to fill the result buffer vector
@@ -230,8 +229,8 @@ public:
             std::make_shared<NesDefaultMemoryAllocator>());
 
         /// TODO #774: Sources sometimes need an extra buffer (reason currently unknown)
-        const auto [backpressureController, fileSource] = InputFormatterTestUtil::createFileSource(
-            sourceCatalog, testFilePath, schema, std::move(sourceBufferPool), numberOfRequiredSourceBuffers);
+        const auto [backpressureController, fileSource]
+            = InputFormatterTestUtil::createFileSource(testFilePath, schema, std::move(sourceBufferPool), numberOfRequiredSourceBuffers);
         fileSource->start(InputFormatterTestUtil::getEmitFunction(rawBuffers));
         rawBuffers.waitForSize(numberOfExpectedRawBuffers);
         INVARIANT(
@@ -311,13 +310,13 @@ public:
 
             /// Create compiled pipeline stage containing InputFormatter and EmitOperator(emits formatted buffers into 'resultBuffers')
 
-            auto inputFormatterConfig = std::unordered_map<std::string, std::string>{{"TUPLE_DELIMITER", "\n"}};
+            auto inputFormatterConfig = std::vector<std::pair<std::string, std::string>>{{"TUPLE_DELIMITER", "\n"}};
             if (testConfig.formatterType == "CSV")
             {
-                inputFormatterConfig.emplace("FIELD_DELIMITER", "|");
+                inputFormatterConfig.emplace_back("FIELD_DELIMITER", "|");
             }
             const auto parserConfiguration
-                = InputFormatterValidationProvider::provide(testConfig.formatterType, std::move(inputFormatterConfig)).value();
+                = InputFormatterTestUtil::provideInputFormatterDescriptor(testConfig.formatterType, inputFormatterConfig);
             auto testStage = InputFormatterTestUtil::createInputFormatter(
                 parserConfiguration,
                 setupResult.schema,
@@ -355,93 +354,100 @@ public:
 
 TEST_F(SmallFilesTest, testTwoIntegerColumnsJSON)
 {
-    runTest(TestConfig{
-        .testFileName = "TwoIntegerColumns",
-        .formatterType = "JSON",
-        .fileEnding = "JSON",
-        .hasSpanningTuples = true,
-        .numberOfIterations = 1,
-        .numberOfThreads = 8,
-        .sizeOfRawBuffers = 128,
-        .isCompiled = true});
+    runTest(
+        TestConfig{
+            .testFileName = "TwoIntegerColumns",
+            .formatterType = "JSON",
+            .fileEnding = "JSON",
+            .hasSpanningTuples = true,
+            .numberOfIterations = 1,
+            .numberOfThreads = 8,
+            .sizeOfRawBuffers = 128,
+            .isCompiled = true});
 }
 
 TEST_F(SmallFilesTest, testBimboDataJSON)
 {
-    runTest(TestConfig{
-        .testFileName = "Bimbo",
-        .formatterType = "JSON",
-        .fileEnding = "JSON",
-        .hasSpanningTuples = true,
-        .numberOfIterations = 1,
-        .numberOfThreads = 8,
-        .sizeOfRawBuffers = 128,
-        .isCompiled = true});
+    runTest(
+        TestConfig{
+            .testFileName = "Bimbo",
+            .formatterType = "JSON",
+            .fileEnding = "JSON",
+            .hasSpanningTuples = true,
+            .numberOfIterations = 1,
+            .numberOfThreads = 8,
+            .sizeOfRawBuffers = 128,
+            .isCompiled = true});
 }
 
 TEST_F(SmallFilesTest, testFoodDataJSON)
 {
-    runTest(TestConfig{
-        .testFileName = "Food",
-        .formatterType = "JSON",
-        .fileEnding = "JSON",
-        .hasSpanningTuples = true,
-        .numberOfIterations = 1,
-        .numberOfThreads = 8,
-        .sizeOfRawBuffers = 128,
-        .isCompiled = true});
+    runTest(
+        TestConfig{
+            .testFileName = "Food",
+            .formatterType = "JSON",
+            .fileEnding = "JSON",
+            .hasSpanningTuples = true,
+            .numberOfIterations = 1,
+            .numberOfThreads = 8,
+            .sizeOfRawBuffers = 128,
+            .isCompiled = true});
 }
 
 TEST_F(SmallFilesTest, testSpaceCraftTelemetryJSON)
 {
-    runTest(TestConfig{
-        .testFileName = "Spacecraft_Telemetry",
-        .formatterType = "JSON",
-        .fileEnding = "JSON",
-        .hasSpanningTuples = true,
-        .numberOfIterations = 1,
-        .numberOfThreads = 8,
-        .sizeOfRawBuffers = 128,
-        .isCompiled = true});
+    runTest(
+        TestConfig{
+            .testFileName = "Spacecraft_Telemetry",
+            .formatterType = "JSON",
+            .fileEnding = "JSON",
+            .hasSpanningTuples = true,
+            .numberOfIterations = 1,
+            .numberOfThreads = 8,
+            .sizeOfRawBuffers = 128,
+            .isCompiled = true});
 }
 
 TEST_F(SmallFilesTest, testTwoIntegerColumns)
 {
-    runTest(TestConfig{
-        .testFileName = "TwoIntegerColumns",
-        .formatterType = "CSV",
-        .fileEnding = "CSV",
-        .hasSpanningTuples = true,
-        .numberOfIterations = 1,
-        .numberOfThreads = 8,
-        .sizeOfRawBuffers = 16,
-        .isCompiled = true});
+    runTest(
+        TestConfig{
+            .testFileName = "TwoIntegerColumns",
+            .formatterType = "CSV",
+            .fileEnding = "CSV",
+            .hasSpanningTuples = true,
+            .numberOfIterations = 1,
+            .numberOfThreads = 8,
+            .sizeOfRawBuffers = 16,
+            .isCompiled = true});
 }
 
 TEST_F(SmallFilesTest, testBimboData)
 {
-    runTest(TestConfig{
-        .testFileName = "Bimbo",
-        .formatterType = "CSV",
-        .fileEnding = "CSV",
-        .hasSpanningTuples = true,
-        .numberOfIterations = 1,
-        .numberOfThreads = 8,
-        .sizeOfRawBuffers = 2,
-        .isCompiled = true});
+    runTest(
+        TestConfig{
+            .testFileName = "Bimbo",
+            .formatterType = "CSV",
+            .fileEnding = "CSV",
+            .hasSpanningTuples = true,
+            .numberOfIterations = 1,
+            .numberOfThreads = 8,
+            .sizeOfRawBuffers = 2,
+            .isCompiled = true});
 }
 
 TEST_F(SmallFilesTest, testFoodData)
 {
-    runTest(TestConfig{
-        .testFileName = "Food",
-        .formatterType = "CSV",
-        .fileEnding = "CSV",
-        .hasSpanningTuples = true,
-        .numberOfIterations = 10,
-        .numberOfThreads = 8,
-        .sizeOfRawBuffers = 2,
-        .isCompiled = true});
+    runTest(
+        TestConfig{
+            .testFileName = "Food",
+            .formatterType = "CSV",
+            .fileEnding = "CSV",
+            .hasSpanningTuples = true,
+            .numberOfIterations = 10,
+            .numberOfThreads = 8,
+            .sizeOfRawBuffers = 2,
+            .isCompiled = true});
 }
 
 TEST_F(SmallFilesTest, testSpaceCraftTelemetryData)

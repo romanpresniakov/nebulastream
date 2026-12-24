@@ -15,7 +15,7 @@
 //! Reaches a worker in another process over gRPC.
 
 use super::{CallError, WorkerClient};
-use crate::config::{CONNECT_TIMEOUT, RPC_TIMEOUT};
+use crate::config::{CONNECT_TIMEOUT, RPC_TIMEOUT, START_RPC_TIMEOUT};
 use anyhow::Context;
 use model::error::{CodedError, ErrorCode};
 use model::identifier::QueryFragmentId;
@@ -54,26 +54,33 @@ pub use worker_rpc_service::worker_rpc_service_client::WorkerRpcServiceClient;
 
 /// The returned client stays usable after the worker went away, because its channel reconnects on the next call.
 pub(crate) async fn connect(addr: NetworkAddr) -> anyhow::Result<RemoteClient> {
-    let channel = Endpoint::from_shared(format!("http://{addr}"))?
-        .connect_timeout(CONNECT_TIMEOUT)
+    let endpoint = Endpoint::from_shared(format!("http://{addr}"))?.connect_timeout(CONNECT_TIMEOUT);
+    let channel = endpoint
+        .clone()
         .timeout(RPC_TIMEOUT)
         .connect()
         .await
         .inspect_err(|e| warn!(%addr, error = %e, "worker unreachable"))
         .with_context(|| format!("failed to connect to {addr}"))?;
-    Ok(RemoteClient { channel, addr })
+    let start_channel = endpoint.timeout(START_RPC_TIMEOUT).connect_lazy();
+    Ok(RemoteClient {
+        channel,
+        start_channel,
+        addr,
+    })
 }
 
 #[derive(Clone)]
 pub(crate) struct RemoteClient {
     channel: Channel,
+    start_channel: Channel, ///fixme: ask grigorii and change later?
     addr: NetworkAddr,
 }
 
 impl WorkerClient for RemoteClient {
     #[tracing::instrument(level = "debug", skip(self, plan))]
     async fn start(&self, plan: SerializableQueryPlan) -> Result<(), CallError> {
-        WorkerRpcServiceClient::new(self.channel.clone())
+        WorkerRpcServiceClient::new(self.start_channel.clone())
             .start_query(StartQueryRequest {
                 query_plan: Some(plan),
             })

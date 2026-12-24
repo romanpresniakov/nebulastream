@@ -39,3 +39,7 @@ pub(crate) const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 /// Bounds every call to a remote worker, including a start, and the worker replies to a start only after it has compiled the fragment.
 /// A start that exceeds it goes on at the worker, so its repeat finds the fragment already accepted.
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounds a start instead of `RPC_TIMEOUT`. A plan can carry models of several hundred MB, whose transfer alone takes
+/// longer than `RPC_TIMEOUT`; a start cut off by the timeout never reaches the worker and is sent again in full.
+pub(crate) const START_RPC_TIMEOUT: Duration = Duration::from_secs(180);

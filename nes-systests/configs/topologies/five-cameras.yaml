@@ -1,0 +1,63 @@
+# Topology:
+#
+#   ┌──────────────────────┐
+#   │ camera-01:8080 (S)   │──┐
+#   └──────────────────────┘  │
+#   ┌──────────────────────┐  │
+#   │ camera-02:8080 (S)   │──┤
+#   └──────────────────────┘  │
+#   ┌──────────────────────┐  │     ┌──────────────────────────┐
+#   │ camera-03:8080 (S)   │──┼────►│ sink-node:8080 (K)       │
+#   └──────────────────────┘  │     │ max_operators: 10000     │
+#   ┌──────────────────────┐  │     └──────────────────────────┘
+#   │ camera-04:8080 (S)   │──┤
+#   └──────────────────────┘  │
+#   ┌──────────────────────┐  │
+#   │ camera-05:8080 (S)   │──┘
+#   └──────────────────────┘
+#
+#  One worker per camera of the MultiTSF model, all connected directly to the sink.
+workers:
+  - host: "sink-node:8080"
+    data_address: "sink-node:9090"
+    max_operators: 10000
+
+  - host: "camera-01:8080"
+    data_address: "camera-01:9090"
+    max_operators: 16
+    downstream:
+      - "sink-node:8080"
+
+  - host: "camera-02:8080"
+    data_address: "camera-02:9090"
+    max_operators: 16
+    downstream:
+      - "sink-node:8080"
+
+  - host: "camera-03:8080"
+    data_address: "camera-03:9090"
+    max_operators: 16
+    downstream:
+      - "sink-node:8080"
+
+  - host: "camera-04:8080"
+    data_address: "camera-04:9090"
+    max_operators: 16
+    downstream:
+      - "sink-node:8080"
+
+  - host: "camera-05:8080"
+    data_address: "camera-05:9090"
+    max_operators: 16
+    downstream:
+      - "sink-node:8080"
+
+allow_source_placement:
+  - "camera-01:8080"
+  - "camera-02:8080"
+  - "camera-03:8080"
+  - "camera-04:8080"
+  - "camera-05:8080"
+
+allow_sink_placement:
+  - "sink-node:8080"

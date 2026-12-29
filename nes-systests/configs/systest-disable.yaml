@@ -10,3 +10,4 @@ exclude_groups:
   - large
   - FourStations
   - TEAMBenchmark
+  - MultiTSFBenchmark

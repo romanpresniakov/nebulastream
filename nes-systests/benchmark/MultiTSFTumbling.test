@@ -1,0 +1,315 @@
+# name: benchmark/MultiTSFTumbling.test
+# description: Latency and memory usage test of the distributed MultiTSF setup with five cameras. Please note that this test only uses tumbling windows.
+# groups: [MultiTSFBenchmark]
+
+# Every camera reads one frame per second from its sensor (sensor-0N:5000) and decodes them.
+#   query 1: Baseline, scores only (checks the result)
+#   query 2: Baseline with latency timestamps
+#   query 3: Partitioned, scores only (checks the result)
+#   query 4: Partitioned with latency timestamps
+# Queries 1 and 3 are for the network measurement and the correctness check, queries 2 and 4 for the latency measurement.
+# The scores are compared as base64 text, so queries 1 and 3 only pass if NES computes bit-identical floats; if they fail,
+# compare the scores with datasets/multiTSF/expected_scores.py --compare.
+#
+# Usage:
+#     systest -t nes-systests/benchmark/MultiTSFTumbling.test -g MultiTSFBenchmark --remote
+#         --clusterConfig nes-systests/configs/topologies/five-cameras.yaml
+
+CREATE LOGICAL SOURCE camera1(clip_idx UINT64 NOT NULL, camera_slot UINT64 NOT NULL, frame_idx UINT64 NOT NULL,
+    timestamp_ms UINT64 NOT NULL, video VARSIZED NOT NULL, audio VARSIZED NOT NULL, sent_ts UINT64 NOT NULL);
+CREATE PHYSICAL SOURCE FOR camera1 TYPE TCP SET('camera-01:8080' AS "SOURCE"."HOST", 'sensor-01' AS "TCP_SOURCE"."SOCKET_HOST",
+    5000 AS "TCP_SOURCE"."SOCKET_PORT", 10 AS "TCP_SOURCE"."FLUSH_INTERVAL_MS");
+CREATE LOGICAL SOURCE camera2(clip_idx UINT64 NOT NULL, camera_slot UINT64 NOT NULL, frame_idx UINT64 NOT NULL,
+    timestamp_ms UINT64 NOT NULL, video VARSIZED NOT NULL, audio VARSIZED NOT NULL, sent_ts UINT64 NOT NULL);
+CREATE PHYSICAL SOURCE FOR camera2 TYPE TCP SET('camera-02:8080' AS "SOURCE"."HOST", 'sensor-02' AS "TCP_SOURCE"."SOCKET_HOST",
+    5000 AS "TCP_SOURCE"."SOCKET_PORT", 10 AS "TCP_SOURCE"."FLUSH_INTERVAL_MS");
+CREATE LOGICAL SOURCE camera3(clip_idx UINT64 NOT NULL, camera_slot UINT64 NOT NULL, frame_idx UINT64 NOT NULL,
+    timestamp_ms UINT64 NOT NULL, video VARSIZED NOT NULL, audio VARSIZED NOT NULL, sent_ts UINT64 NOT NULL);
+CREATE PHYSICAL SOURCE FOR camera3 TYPE TCP SET('camera-03:8080' AS "SOURCE"."HOST", 'sensor-03' AS "TCP_SOURCE"."SOCKET_HOST",
+    5000 AS "TCP_SOURCE"."SOCKET_PORT", 10 AS "TCP_SOURCE"."FLUSH_INTERVAL_MS");
+CREATE LOGICAL SOURCE camera4(clip_idx UINT64 NOT NULL, camera_slot UINT64 NOT NULL, frame_idx UINT64 NOT NULL,
+    timestamp_ms UINT64 NOT NULL, video VARSIZED NOT NULL, audio VARSIZED NOT NULL, sent_ts UINT64 NOT NULL);
+CREATE PHYSICAL SOURCE FOR camera4 TYPE TCP SET('camera-04:8080' AS "SOURCE"."HOST", 'sensor-04' AS "TCP_SOURCE"."SOCKET_HOST",
+    5000 AS "TCP_SOURCE"."SOCKET_PORT", 10 AS "TCP_SOURCE"."FLUSH_INTERVAL_MS");
+CREATE LOGICAL SOURCE camera5(clip_idx UINT64 NOT NULL, camera_slot UINT64 NOT NULL, frame_idx UINT64 NOT NULL,
+    timestamp_ms UINT64 NOT NULL, video VARSIZED NOT NULL, audio VARSIZED NOT NULL, sent_ts UINT64 NOT NULL);
+CREATE PHYSICAL SOURCE FOR camera5 TYPE TCP SET('camera-05:8080' AS "SOURCE"."HOST", 'sensor-05' AS "TCP_SOURCE"."SOCKET_HOST",
+    5000 AS "TCP_SOURCE"."SOCKET_PORT", 10 AS "TCP_SOURCE"."FLUSH_INTERVAL_MS");
+
+CREATE MODEL videoEncoder ('model/multitsf/multitsf_video_encoder.onnx')
+INPUT (frame VARSIZED)
+OUTPUT (video_embedding VARSIZED);
+
+CREATE MODEL audioEncoder ('model/multitsf/multitsf_audio_encoder.onnx')
+INPUT (segment VARSIZED)
+OUTPUT (audio_embedding VARSIZED);
+
+CREATE MODEL multiTsfHead ('model/multitsf/multitsf_head.onnx')
+INPUT (video_embeddings VARSIZED, audio_embeddings VARSIZED)
+OUTPUT (scores VARSIZED);
+
+CREATE MODEL multiTsfBaseline ('model/multitsf/multitsf_full.onnx')
+INPUT (frames VARSIZED, segments VARSIZED)
+OUTPUT (scores VARSIZED);
+
+CREATE SINK prediction_baseline(clip_idx UINT64 NOT NULL,
+                                scores VARSIZED NOT NULL,
+                                last_sent_ts UINT64 NOT NULL,
+                                last_ingest_ts UINT64 NOT NULL,
+                                sink_arrival_ts UINT64 NOT NULL,
+                                output_ts UINT64 NOT NULL) TYPE File;
+
+CREATE SINK prediction_partitioned(clip_idx UINT64 NOT NULL,
+                                   scores VARSIZED NOT NULL,
+                                   last_sent_ts UINT64 NOT NULL,
+                                   last_ingest_ts UINT64 NOT NULL,
+                                   last_camera_done_ts UINT64 NOT NULL,
+                                   sink_arrival_ts UINT64 NOT NULL,
+                                   output_ts UINT64 NOT NULL) TYPE File;
+
+CREATE SINK scores_baseline(clip_idx UINT64 NOT NULL,
+                            scores VARSIZED NOT NULL) TYPE File;
+
+CREATE SINK scores_partitioned(clip_idx UINT64 NOT NULL,
+                               scores VARSIZED NOT NULL) TYPE File;
+
+SELECT clip_idx, TO_BASE64(scores) AS scores
+FROM MODEL_INFERENCE(multiTsfBaseline, (
+    SELECT clip_idx,
+        TENSOR_AGG(frame AT (camera_slot, frame_idx) SHAPE (5, 70, 150528)) AS frames, # 224 * 224 * 3
+        TENSOR_AGG(segment AT (camera_slot, frame_idx) SHAPE (5, 70, 131072)) AS segments # 1024 * 128
+    FROM (
+            SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, FROM_BASE64(video) AS frame, FROM_BASE64(audio) AS segment FROM camera1
+            UNION
+            SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, FROM_BASE64(video) AS frame, FROM_BASE64(audio) AS segment FROM camera2
+            UNION
+            SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, FROM_BASE64(video) AS frame, FROM_BASE64(audio) AS segment FROM camera3
+            UNION
+            SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, FROM_BASE64(video) AS frame, FROM_BASE64(audio) AS segment FROM camera4
+            UNION
+            SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, FROM_BASE64(video) AS frame, FROM_BASE64(audio) AS segment FROM camera5
+        )
+    GROUP BY clip_idx
+    WINDOW TUMBLING(timestamp_ms, SIZE 70 SEC)))
+INTO scores_baseline;
+----
+0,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
+
+SELECT clip_idx, TO_BASE64(scores) AS scores, last_sent_ts, last_ingest_ts, sink_arrival_ts, CLOCK() AS output_ts
+FROM MODEL_INFERENCE(multiTsfBaseline, (
+    SELECT clip_idx,
+        TENSOR_AGG(frame AT (camera_slot, frame_idx) SHAPE (5, 70, 150528)) AS frames, # 224 * 224 * 3
+        TENSOR_AGG(segment AT (camera_slot, frame_idx) SHAPE (5, 70, 131072)) AS segments, # 1024 * 128
+        MAX(sent_ts) AS last_sent_ts, MAX(ingest_ts) AS last_ingest_ts,
+        MAX(CLOCK()) AS sink_arrival_ts
+    FROM (
+            SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, FROM_BASE64(video) AS frame, FROM_BASE64(audio) AS segment, sent_ts, CLOCK() AS ingest_ts FROM camera1
+            UNION
+            SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, FROM_BASE64(video) AS frame, FROM_BASE64(audio) AS segment, sent_ts, CLOCK() AS ingest_ts FROM camera2
+            UNION
+            SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, FROM_BASE64(video) AS frame, FROM_BASE64(audio) AS segment, sent_ts, CLOCK() AS ingest_ts FROM camera3
+            UNION
+            SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, FROM_BASE64(video) AS frame, FROM_BASE64(audio) AS segment, sent_ts, CLOCK() AS ingest_ts FROM camera4
+            UNION
+            SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, FROM_BASE64(video) AS frame, FROM_BASE64(audio) AS segment, sent_ts, CLOCK() AS ingest_ts FROM camera5
+        )
+    GROUP BY clip_idx
+    WINDOW TUMBLING(timestamp_ms, SIZE 70 SEC)))
+INTO prediction_baseline;
+----
+# the timestamps are unknown in advance, so the check always fails
+0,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,0,0,0,0
+
+SELECT clip_idx, TO_BASE64(scores) AS scores
+FROM MODEL_INFERENCE(multiTsfHead, (
+    SELECT clip_idx,
+        TENSOR_AGG(video_embedding AT (camera_slot, frame_idx) SHAPE (5, 70, 384)) AS video_embeddings, # 384 = embedding size
+        TENSOR_AGG(audio_embedding AT (camera_slot, frame_idx) SHAPE (5, 70, 384)) AS audio_embeddings # 384 = embedding size
+    FROM (
+        SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, video_embedding, audio_embedding
+        FROM MODEL_INFERENCE(
+            audioEncoder,
+            MODEL_INFERENCE(
+                                videoEncoder, (
+                                        SELECT clip_idx,
+                                        camera_slot,
+                                        frame_idx,
+                                        timestamp_ms,
+                                        FROM_BASE64(video) AS frame,
+                                        FROM_BASE64(audio) AS segment
+                                        FROM camera1
+                                )
+            )
+        )
+        UNION
+        SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, video_embedding, audio_embedding
+                FROM MODEL_INFERENCE(
+                    audioEncoder,
+                    MODEL_INFERENCE(
+                                        videoEncoder, (
+                                                SELECT clip_idx,
+                                                camera_slot,
+                                                frame_idx,
+                                                timestamp_ms,
+                                                FROM_BASE64(video) AS frame,
+                                                FROM_BASE64(audio) AS segment
+                                                FROM camera2
+                                        )
+                    )
+        )
+        UNION
+        SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, video_embedding, audio_embedding
+                FROM MODEL_INFERENCE(
+                    audioEncoder,
+                    MODEL_INFERENCE(
+                                        videoEncoder, (
+                                                SELECT clip_idx,
+                                                camera_slot,
+                                                frame_idx,
+                                                timestamp_ms,
+                                                FROM_BASE64(video) AS frame,
+                                                FROM_BASE64(audio) AS segment
+                                                FROM camera3
+                                        )
+                    )
+        )
+        UNION
+        SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, video_embedding, audio_embedding
+                FROM MODEL_INFERENCE(
+                    audioEncoder,
+                    MODEL_INFERENCE(
+                                        videoEncoder, (
+                                                SELECT clip_idx,
+                                                camera_slot,
+                                                frame_idx,
+                                                timestamp_ms,
+                                                FROM_BASE64(video) AS frame,
+                                                FROM_BASE64(audio) AS segment
+                                                FROM camera4
+                                        )
+                    )
+        )
+        UNION
+        SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, video_embedding, audio_embedding
+                FROM MODEL_INFERENCE(
+                    audioEncoder,
+                    MODEL_INFERENCE(
+                                        videoEncoder, (
+                                                SELECT clip_idx,
+                                                camera_slot,
+                                                frame_idx,
+                                                timestamp_ms,
+                                                FROM_BASE64(video) AS frame,
+                                                FROM_BASE64(audio) AS segment
+                                                FROM camera5
+                                        )
+                    )
+        )
+    )
+    GROUP BY clip_idx
+    WINDOW TUMBLING(timestamp_ms, SIZE 70 SEC)))
+INTO scores_partitioned;
+----
+0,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
+
+SELECT clip_idx, TO_BASE64(scores) AS scores, last_sent_ts, last_ingest_ts, last_camera_done_ts, sink_arrival_ts, CLOCK() AS output_ts
+FROM MODEL_INFERENCE(multiTsfHead, (
+    SELECT clip_idx,
+        TENSOR_AGG(video_embedding AT (camera_slot, frame_idx) SHAPE (5, 70, 384)) AS video_embeddings, # 384 = embedding size
+        TENSOR_AGG(audio_embedding AT (camera_slot, frame_idx) SHAPE (5, 70, 384)) AS audio_embeddings, # 384 = embedding size
+        MAX(sent_ts) AS last_sent_ts,
+        MAX(ingest_ts) AS last_ingest_ts,
+        MAX(camera_done_ts) AS last_camera_done_ts,
+        MAX(CLOCK()) AS sink_arrival_ts
+    FROM (
+        SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, video_embedding, audio_embedding, sent_ts, ingest_ts, CLOCK() AS camera_done_ts
+        FROM MODEL_INFERENCE(
+            audioEncoder,
+            MODEL_INFERENCE(
+                                videoEncoder, (
+                                        SELECT clip_idx,
+                                        camera_slot,
+                                        frame_idx,
+                                        timestamp_ms,
+                                        FROM_BASE64(video) AS frame,
+                                        FROM_BASE64(audio) AS segment,
+                                        sent_ts, CLOCK() AS ingest_ts
+                                        FROM camera1
+                                )
+            )
+        )
+        UNION
+        SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, video_embedding, audio_embedding, sent_ts, ingest_ts, CLOCK() AS camera_done_ts
+                FROM MODEL_INFERENCE(
+                    audioEncoder,
+                    MODEL_INFERENCE(
+                                        videoEncoder, (
+                                                SELECT clip_idx,
+                                                camera_slot,
+                                                frame_idx,
+                                                timestamp_ms,
+                                                FROM_BASE64(video) AS frame,
+                                                FROM_BASE64(audio) AS segment,
+                                                sent_ts, CLOCK() AS ingest_ts
+                                                FROM camera2
+                                        )
+                    )
+        )
+        UNION
+        SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, video_embedding, audio_embedding, sent_ts, ingest_ts, CLOCK() AS camera_done_ts
+                FROM MODEL_INFERENCE(
+                    audioEncoder,
+                    MODEL_INFERENCE(
+                                        videoEncoder, (
+                                                SELECT clip_idx,
+                                                camera_slot,
+                                                frame_idx,
+                                                timestamp_ms,
+                                                FROM_BASE64(video) AS frame,
+                                                FROM_BASE64(audio) AS segment,
+                                                sent_ts, CLOCK() AS ingest_ts
+                                                FROM camera3
+                                        )
+                    )
+        )
+        UNION
+        SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, video_embedding, audio_embedding, sent_ts, ingest_ts, CLOCK() AS camera_done_ts
+                FROM MODEL_INFERENCE(
+                    audioEncoder,
+                    MODEL_INFERENCE(
+                                        videoEncoder, (
+                                                SELECT clip_idx,
+                                                camera_slot,
+                                                frame_idx,
+                                                timestamp_ms,
+                                                FROM_BASE64(video) AS frame,
+                                                FROM_BASE64(audio) AS segment,
+                                                sent_ts, CLOCK() AS ingest_ts
+                                                FROM camera4
+                                        )
+                    )
+        )
+        UNION
+        SELECT clip_idx, camera_slot, frame_idx, timestamp_ms, video_embedding, audio_embedding, sent_ts, ingest_ts, CLOCK() AS camera_done_ts
+                FROM MODEL_INFERENCE(
+                    audioEncoder,
+                    MODEL_INFERENCE(
+                                        videoEncoder, (
+                                                SELECT clip_idx,
+                                                camera_slot,
+                                                frame_idx,
+                                                timestamp_ms,
+                                                FROM_BASE64(video) AS frame,
+                                                FROM_BASE64(audio) AS segment,
+                                                sent_ts, CLOCK() AS ingest_ts
+                                                FROM camera5
+                                        )
+                    )
+        )
+    )
+    GROUP BY clip_idx
+    WINDOW TUMBLING(timestamp_ms, SIZE 70 SEC)))
+INTO prediction_partitioned;
+----
+# the timestamps are unknown in advance, so the check always fails
+0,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,0,0,0,0,0
